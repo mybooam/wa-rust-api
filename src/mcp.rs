@@ -32,6 +32,10 @@ const TOOLS: &[(&str, &str)] = &[
         "End a voice call (call_id). Requires WA_MCP_ALLOW_SEND=true",
     ),
     ("list_webhooks", "List webhook subscriptions"),
+    (
+        "send_template_message",
+        "Send an approved WhatsApp template via the official cloud engine (account_id, to, name, language, components?). Requires WA_MCP_ALLOW_SEND=true",
+    ),
 ];
 
 fn tools_json() -> serde_json::Value {
@@ -49,6 +53,11 @@ fn tools_json() -> serde_json::Value {
         {"name": TOOLS[4].0, "description": TOOLS[4].1, "inputSchema": schema(
             serde_json::json!({"call_id": {"type": "string"}}), &["call_id"])},
         {"name": TOOLS[5].0, "description": TOOLS[5].1, "inputSchema": schema(serde_json::json!({}), &[])},
+        {"name": TOOLS[6].0, "description": TOOLS[6].1, "inputSchema": schema(
+            serde_json::json!({"account_id": {"type": "string"}, "to": {"type": "string"},
+                "name": {"type": "string"}, "language": {"type": "string"},
+                "components": {"type": "array"}}),
+            &["account_id", "to", "name", "language"])},
     ])
 }
 
@@ -161,7 +170,10 @@ async fn call_tool(
     name: &str,
     args: &serde_json::Value,
 ) -> Result<String, String> {
-    let mutating = matches!(name, "send_message" | "start_call" | "end_call");
+    let mutating = matches!(
+        name,
+        "send_message" | "send_template_message" | "start_call" | "end_call"
+    );
     state.db.audit("mcp", &format!("tool.{name}"), None);
     if mutating && !state.cfg.mcp_allow_send {
         return Err(
@@ -213,6 +225,32 @@ async fn call_tool(
                 .ok_or_else(|| "invalid recipient number/JID".to_string())?;
             let msg = state
                 .send_message(&account_id, &to, Some(&text), None, "mcp")
+                .await?;
+            Ok(serde_json::to_string_pretty(&msg).unwrap())
+        }
+        "send_template_message" => {
+            let account_id = arg_str(args, "account_id")?;
+            let to_raw = arg_str(args, "to")?;
+            let name = arg_str(args, "name")?;
+            let language = arg_str(args, "language")?;
+            let components = args.get("components").cloned();
+            if let Some(r) = proxy(
+                state,
+                "POST",
+                &format!("/api/v1/accounts/{account_id}/messages/template"),
+                Some(serde_json::json!({
+                    "to": to_raw, "name": name, "language": language,
+                    "components": components,
+                })),
+            )
+            .await
+            {
+                return r;
+            }
+            let to = crate::util::normalize_jid(&to_raw)
+                .ok_or_else(|| "invalid recipient number/JID".to_string())?;
+            let msg = state
+                .send_template(&account_id, &to, &name, &language, components, "mcp")
                 .await?;
             Ok(serde_json::to_string_pretty(&msg).unwrap())
         }

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 pub enum EngineKind {
     Mock,
     WhatsApp,
+    Cloud,
 }
 
 #[derive(Clone, Debug)]
@@ -33,6 +34,13 @@ pub struct Config {
     pub mcp_allow_send: bool,
     pub mcp_api_url: Option<String>,
     pub mcp_api_key: Option<String>,
+    /// Official Cloud API (Graph) settings. Per-account credentials live in
+    /// the DB (encrypted); these are only transport-level knobs.
+    pub cloud_graph_version: String,
+    pub cloud_graph_base: String,
+    pub cloud_allow_custom_base: bool,
+    pub cloud_enforce_window: bool,
+    pub cloud_retry_base_ms: u64,
 }
 
 fn env(name: &str) -> Option<String> {
@@ -49,6 +57,7 @@ impl Config {
     pub fn from_env() -> Self {
         let engine = match env("WA_ENGINE").as_deref() {
             Some("whatsapp") => EngineKind::WhatsApp,
+            Some("cloud") => EngineKind::Cloud,
             _ => EngineKind::Mock,
         };
         let encryption_key = env("WA_ENCRYPTION_KEY").and_then(|v| {
@@ -92,6 +101,16 @@ impl Config {
             mcp_allow_send: env_bool("WA_MCP_ALLOW_SEND", false),
             mcp_api_url: env("WA_MCP_API_URL").map(|v| v.trim_end_matches('/').to_string()),
             mcp_api_key: env("WA_MCP_API_KEY"),
+            cloud_graph_version: env("WA_CLOUD_GRAPH_VERSION").unwrap_or_else(|| "v27.0".into()),
+            cloud_graph_base: env("WA_CLOUD_GRAPH_BASE")
+                .unwrap_or_else(|| "https://graph.facebook.com".into())
+                .trim_end_matches('/')
+                .to_string(),
+            cloud_allow_custom_base: env_bool("WA_CLOUD_ALLOW_CUSTOM_BASE", false),
+            cloud_enforce_window: env_bool("WA_CLOUD_ENFORCE_WINDOW", true),
+            cloud_retry_base_ms: env("WA_CLOUD_RETRY_BASE_MS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(500),
         }
     }
 
@@ -130,6 +149,23 @@ pub fn encrypt_secret(cfg: &Config, plain: &str) -> String {
         }
         None => format!("plain:{plain}"),
     }
+}
+
+/// Like `encrypt_secret` but refuses to store plaintext: official Cloud API
+/// access tokens / app secrets must never sit unencrypted in the DB, so a
+/// missing WA_ENCRYPTION_KEY is a hard error here.
+pub fn encrypt_secret_strict(cfg: &Config, plain: &str) -> Result<String, String> {
+    if cfg.encryption_key.is_none() {
+        return Err(
+            "WA_ENCRYPTION_KEY is required before storing Cloud API credentials              (refusing to store an official access token in plaintext)"
+                .into(),
+        );
+    }
+    let stored = encrypt_secret(cfg, plain);
+    if stored.starts_with("plain:") {
+        return Err("failed to encrypt Cloud API credential".into());
+    }
+    Ok(stored)
 }
 
 pub fn decrypt_secret(cfg: &Config, stored: &str) -> Option<String> {

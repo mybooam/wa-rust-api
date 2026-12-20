@@ -172,6 +172,14 @@
                   <span>Phone <span class="muted">(optional, international format)</span></span>
                   <input id="account-phone" name="phone" type="tel" maxlength="32" placeholder="+6281234567890" autocomplete="off">
                 </label>
+                <label class="field">
+                  <span>Engine</span>
+                  <select id="account-engine" name="engine">
+                    <option value="mock">Mock (demo)</option>
+                    <option value="cloud">Official Cloud API (Meta)</option>
+                    <option value="whatsapp">Unofficial WhatsApp (QR, ban risk)</option>
+                  </select>
+                </label>
                 <button class="button button-primary" type="submit">Create account</button>
               </form>
             </article>
@@ -237,6 +245,54 @@
             </div>
           </article>
         </section>
+
+        <!-- Official Cloud API config -->
+        <article class="card" id="cloud-card">
+          <div class="card-header">
+            <div>
+              <h2>Official Cloud API (Meta)</h2>
+              <p class="muted">Configure a cloud account with its phone number ID and access token.
+              Secrets are encrypted at rest and never shown again (last 4 only).
+              Point Meta's webhook at <code>/webhooks/meta</code> on this service and subscribe to
+              <code>messages</code> and <code>calls</code>.</p>
+            </div>
+          </div>
+          <form id="cloud-form" class="form">
+            <label class="field">
+              <span>WhatsApp account</span>
+              <select id="cloud-account"></select>
+            </label>
+            <div class="form-row">
+              <label class="field">
+                <span>Phone number ID</span>
+                <input id="cloud-phone-number-id" name="phone_number_id" type="text" inputmode="numeric" placeholder="123456789012345" required>
+              </label>
+              <label class="field">
+                <span>WABA / messaging account ID <span class="muted">(optional)</span></span>
+                <input id="cloud-waba-id" name="waba_id" type="text" inputmode="numeric" placeholder="987654321098765">
+              </label>
+            </div>
+            <label class="field">
+              <span>Access token <span class="muted">(leave blank to keep stored)</span></span>
+              <input id="cloud-access-token" name="access_token" type="password" autocomplete="new-password">
+            </label>
+            <div class="form-row">
+              <label class="field">
+                <span>App secret <span class="muted">(webhook signing)</span></span>
+                <input id="cloud-app-secret" name="app_secret" type="password" autocomplete="new-password">
+              </label>
+              <label class="field">
+                <span>Verify token <span class="muted">(webhook handshake)</span></span>
+                <input id="cloud-verify-token" name="verify_token" type="password" autocomplete="new-password">
+              </label>
+            </div>
+            <div class="button-row">
+              <button class="button button-primary" type="submit">Save Cloud API config</button>
+              <button id="cloud-load" class="button" type="button">Show current (masked)</button>
+            </div>
+            <p id="cloud-status" class="muted"></p>
+          </form>
+        </article>
 
         <!-- Chats -->
         <section id="section-chats" class="section" aria-labelledby="chats-title" hidden>
@@ -310,6 +366,26 @@
                   </details>
                   <button class="button button-primary" type="submit">Send message</button>
                 </form>
+                <details>
+                  <summary>Send approved template (official cloud, works outside the 24h window)</summary>
+                  <form id="template-form" class="form form-nested">
+                    <div class="form-row">
+                      <label class="field">
+                        <span>Template name</span>
+                        <input id="template-name" name="name" type="text" placeholder="hello_world" required>
+                      </label>
+                      <label class="field">
+                        <span>Language</span>
+                        <input id="template-language" name="language" type="text" placeholder="en_US" required>
+                      </label>
+                    </div>
+                    <label class="field">
+                      <span>Components JSON <span class="muted">(optional array)</span></span>
+                      <textarea id="template-components" name="components" rows="3" placeholder='[{"type":"body","parameters":[{"type":"text","text":"Budi"}]}]'></textarea>
+                    </label>
+                    <button class="button" type="submit">Send template to recipient above</button>
+                  </form>
+                </details>
               </div>
             </div>
           </article>
@@ -371,6 +447,7 @@
                     <label><input type="checkbox" name="event" value="message.received" checked> message.received</label>
                     <label><input type="checkbox" name="event" value="message.sent" checked> message.sent</label>
                     <label><input type="checkbox" name="event" value="account.status"> account.status</label>
+                    <label><input type="checkbox" name="event" value="message.status"> message.status</label>
                     <label><input type="checkbox" name="event" value="call.ringing"> call.ringing</label>
                     <label><input type="checkbox" name="event" value="call.connected"> call.connected</label>
                     <label><input type="checkbox" name="event" value="call.ended"> call.ended</label>

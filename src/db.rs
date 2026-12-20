@@ -71,6 +71,21 @@ pub struct ApiKeyRow {
     pub hash: String,
 }
 
+/// Official Cloud API credentials for one account. Secret fields hold
+/// AES-256-GCM ciphertext (`enc:...`); plaintext is never stored or
+/// serialized (this struct deliberately does not derive Serialize).
+#[derive(Clone, Debug)]
+pub struct CloudConfigRow {
+    pub account_id: String,
+    pub phone_number_id: String,
+    pub waba_id: Option<String>,
+    pub access_token_stored: String,
+    pub app_secret_stored: Option<String>,
+    pub verify_token_stored: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 #[derive(Clone, Debug)]
 pub struct ChatwootConfigRow {
     pub account_id: String,
@@ -125,6 +140,16 @@ CREATE TABLE IF NOT EXISTS chatwoot_map(
   contact_id TEXT, conversation_id TEXT, source_id TEXT,
   PRIMARY KEY(account_id, chat_jid));
 CREATE INDEX IF NOT EXISTS idx_cw_map_conv ON chatwoot_map(conversation_id);
+CREATE TABLE IF NOT EXISTS cloud_config(
+  account_id TEXT PRIMARY KEY, phone_number_id TEXT NOT NULL,
+  waba_id TEXT, access_token_stored TEXT NOT NULL,
+  app_secret_stored TEXT, verify_token_stored TEXT,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cloud_phone ON cloud_config(phone_number_id);
+CREATE INDEX IF NOT EXISTS idx_messages_wamid ON messages(account_id, message_id);
+CREATE TABLE IF NOT EXISTS idempotency_keys(
+  key TEXT PRIMARY KEY, account_id TEXT NOT NULL,
+  message_row_id INTEGER NOT NULL, created_at INTEGER NOT NULL);
 ";
 
 impl Db {
@@ -237,6 +262,7 @@ impl Db {
             params![id],
         );
         let _ = conn.execute("DELETE FROM chatwoot_map WHERE account_id=?1", params![id]);
+        let _ = conn.execute("DELETE FROM cloud_config WHERE account_id=?1", params![id]);
         conn.execute("DELETE FROM accounts WHERE id=?1", params![id])
             .map(|n| n > 0)
             .unwrap_or(false)
@@ -384,7 +410,8 @@ impl Db {
         let conn = self.conn();
         let mut stmt = match conn.prepare(
             "SELECT chat_jid, COUNT(*), MAX(created_at),
-                    (SELECT body FROM messages m2 WHERE m2.account_id=m.account_id AND m2.chat_jid=m.chat_jid ORDER BY m2.id DESC LIMIT 1)
+                    (SELECT body FROM messages m2 WHERE m2.account_id=m.account_id AND m2.chat_jid=m.chat_jid ORDER BY m2.id DESC LIMIT 1),
+                    (SELECT MAX(created_at) FROM messages m3 WHERE m3.account_id=m.account_id AND m3.chat_jid=m.chat_jid AND m3.direction='incoming')
              FROM messages m WHERE account_id=?1 GROUP BY chat_jid ORDER BY MAX(created_at) DESC LIMIT 200",
         ) {
             Ok(s) => s,
@@ -396,6 +423,11 @@ impl Db {
                 "message_count": r.get::<_, i64>(1)?,
                 "last_at": r.get::<_, i64>(2)?,
                 "last_body": r.get::<_, Option<String>>(3)?,
+                "last_inbound_at": r.get::<_, Option<i64>>(4)?,
+                // Official Cloud API 24h customer-service window.
+                "window_open": r.get::<_, Option<i64>>(4)?
+                    .map(|t| t + 86_400 > crate::util::now_unix()).unwrap_or(false),
+                "window_expires_at": r.get::<_, Option<i64>>(4)?.map(|t| t + 86_400),
             }))
         });
         match rows {
@@ -559,6 +591,169 @@ impl Db {
         );
     }
 
+    // ---- cloud (official) config ----
+    pub fn upsert_cloud_config(&self, c: &CloudConfigRow) -> Result<(), String> {
+        self.conn()
+            .execute(
+                "INSERT INTO cloud_config(account_id,phone_number_id,waba_id,access_token_stored,app_secret_stored,verify_token_stored,created_at,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                 ON CONFLICT(account_id) DO UPDATE SET phone_number_id=?2,waba_id=?3,
+                   access_token_stored=?4,app_secret_stored=?5,verify_token_stored=?6,updated_at=?8",
+                params![
+                    c.account_id, c.phone_number_id, c.waba_id, c.access_token_stored,
+                    c.app_secret_stored, c.verify_token_stored, c.created_at, c.updated_at
+                ],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_cloud_config(&self, account_id: &str) -> Option<CloudConfigRow> {
+        self.conn()
+            .query_row(
+                "SELECT account_id,phone_number_id,waba_id,access_token_stored,app_secret_stored,verify_token_stored,created_at,updated_at
+                 FROM cloud_config WHERE account_id=?1",
+                params![account_id],
+                row_cloud_config,
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn cloud_config_by_phone_number_id(&self, phone_number_id: &str) -> Option<CloudConfigRow> {
+        self.conn()
+            .query_row(
+                "SELECT account_id,phone_number_id,waba_id,access_token_stored,app_secret_stored,verify_token_stored,created_at,updated_at
+                 FROM cloud_config WHERE phone_number_id=?1",
+                params![phone_number_id],
+                row_cloud_config,
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn list_cloud_configs(&self) -> Vec<CloudConfigRow> {
+        let conn = self.conn();
+        let mut stmt = match conn.prepare(
+            "SELECT account_id,phone_number_id,waba_id,access_token_stored,app_secret_stored,verify_token_stored,created_at,updated_at FROM cloud_config",
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        let out = match stmt.query_map([], row_cloud_config) {
+            Ok(it) => it.filter_map(|r| r.ok()).collect(),
+            Err(_) => vec![],
+        };
+        out
+    }
+
+    pub fn delete_cloud_config(&self, account_id: &str) -> bool {
+        self.conn()
+            .execute(
+                "DELETE FROM cloud_config WHERE account_id=?1",
+                params![account_id],
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    pub fn set_account_engine(&self, id: &str, engine: &str) {
+        let _ = self.conn().execute(
+            "UPDATE accounts SET engine=?2, updated_at=?3 WHERE id=?1",
+            params![id, engine, crate::util::now_unix()],
+        );
+    }
+
+    // ---- message dedupe / status / window ----
+    pub fn message_exists(&self, account_id: &str, message_id: &str) -> bool {
+        self.conn()
+            .query_row(
+                "SELECT 1 FROM messages WHERE account_id=?1 AND message_id=?2 LIMIT 1",
+                params![account_id, message_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    pub fn update_message_status(&self, account_id: &str, message_id: &str, status: &str) -> bool {
+        self.conn()
+            .execute(
+                "UPDATE messages SET status=?3 WHERE account_id=?1 AND message_id=?2",
+                params![account_id, message_id, status],
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    pub fn last_inbound_at(&self, account_id: &str, chat_jid: &str) -> Option<i64> {
+        self.conn()
+            .query_row(
+                "SELECT MAX(created_at) FROM messages
+                 WHERE account_id=?1 AND chat_jid=?2 AND direction='incoming'",
+                params![account_id, chat_jid],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+    }
+
+    pub fn last_incoming_message_id(&self, account_id: &str, chat_jid: &str) -> Option<String> {
+        self.conn()
+            .query_row(
+                "SELECT message_id FROM messages
+                 WHERE account_id=?1 AND chat_jid=?2 AND direction='incoming'
+                 ORDER BY id DESC LIMIT 1",
+                params![account_id, chat_jid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn get_message_by_row_id(&self, row_id: i64) -> Option<Message> {
+        self.conn()
+            .query_row(
+                "SELECT id,account_id,chat_jid,message_id,direction,kind,body,media_url,status,origin,created_at
+                 FROM messages WHERE id=?1",
+                params![row_id],
+                row_message,
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    // ---- idempotency (avoid double-paid sends on client retries) ----
+    pub fn idempotency_lookup(&self, key: &str) -> Option<Message> {
+        let row_id: Option<i64> = self
+            .conn()
+            .query_row(
+                "SELECT message_row_id FROM idempotency_keys WHERE key=?1",
+                params![key],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        row_id.and_then(|id| self.get_message_by_row_id(id))
+    }
+
+    pub fn idempotency_store(&self, key: &str, account_id: &str, message_row_id: i64) {
+        let _ = self.conn().execute(
+            "INSERT OR IGNORE INTO idempotency_keys(key,account_id,message_row_id,created_at)
+             VALUES(?1,?2,?3,?4)",
+            params![key, account_id, message_row_id, crate::util::now_unix()],
+        );
+    }
+
     // ---- chatwoot ----
     pub fn upsert_chatwoot_config(&self, c: &ChatwootConfigRow) {
         let _ = self.conn().execute(
@@ -665,6 +860,19 @@ impl Db {
             .ok()
             .flatten()
     }
+}
+
+fn row_cloud_config(r: &rusqlite::Row) -> rusqlite::Result<CloudConfigRow> {
+    Ok(CloudConfigRow {
+        account_id: r.get(0)?,
+        phone_number_id: r.get(1)?,
+        waba_id: r.get(2)?,
+        access_token_stored: r.get(3)?,
+        app_secret_stored: r.get(4)?,
+        verify_token_stored: r.get(5)?,
+        created_at: r.get(6)?,
+        updated_at: r.get(7)?,
+    })
 }
 
 fn row_account(r: &rusqlite::Row) -> rusqlite::Result<Account> {

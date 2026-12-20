@@ -52,6 +52,17 @@ pub trait WaEngine: Send + Sync {
         media_url: &str,
         caption: Option<&str>,
     ) -> Result<String, String>;
+    /// Official Cloud API template message (only the `cloud` engine
+    /// implements this; other engines return an explicit error).
+    async fn send_template(
+        &self,
+        _to_jid: &str,
+        _name: &str,
+        _language: &str,
+        _components: Option<serde_json::Value>,
+    ) -> Result<String, String> {
+        Err("template messages require the official cloud engine".into())
+    }
     async fn presence(&self, to_jid: &str, state: &str) -> Result<(), String>;
     async fn mark_read(&self, chat_jid: &str, message_id: Option<&str>) -> Result<(), String>;
     async fn start_call(&self, call_id: &str, to_jid: &str) -> Result<(), String>;

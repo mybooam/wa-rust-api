@@ -355,6 +355,8 @@ function renderDashboardAccounts() {
     main.append(el("div", "list-item-meta", accountMeta(account)));
     row.append(main, badge(account.status));
     if (account.engine === "mock") row.append(badge("demo", "demo"));
+    if (account.engine === "cloud") row.append(badge("official", "official"));
+    if (account.engine === "whatsapp") row.append(badge("unofficial", "demo"));
     return row;
   }));
 }
@@ -362,7 +364,7 @@ function renderDashboardAccounts() {
 /* ---------------- accounts ---------------- */
 
 function populateAccountSelects() {
-  const selects = [$("chat-account"), $("call-account"), $("chatwoot-account")];
+  const selects = [$("chat-account"), $("call-account"), $("chatwoot-account"), $("cloud-account")];
   for (const select of selects) {
     const previous = select.value;
     select.replaceChildren(...state.accounts.map((account) => {
@@ -399,6 +401,8 @@ function renderAccounts() {
       accountMeta(account) + " · Created " + formatTime(account.created_at)));
     row.append(main, badge(account.status));
     if (account.engine === "mock") row.append(badge("demo", "demo"));
+    if (account.engine === "cloud") row.append(badge("official", "official"));
+    if (account.engine === "whatsapp") row.append(badge("unofficial", "demo"));
 
     const actions = el("div", "list-item-actions");
     if (account.status === "connected") {
@@ -444,7 +448,7 @@ async function deleteAccount(account) {
 
 async function createAccount(event) {
   event.preventDefault();
-  const body = { name: $("account-name").value.trim() };
+  const body = { name: $("account-name").value.trim(), engine: $("account-engine").value };
   const id = $("account-id").value.trim();
   const phone = $("account-phone").value.trim();
   if (id) body.id = id;
@@ -455,7 +459,11 @@ async function createAccount(event) {
       toast("Account created", (account && account.name) || body.name, "success");
       $("account-form").reset();
       await loadAccounts();
-      if (account && account.id) openPairing(account);
+      if (account && account.id && account.engine !== "cloud") openPairing(account);
+      if (account && account.engine === "cloud") {
+        $("cloud-account").value = account.id;
+        toast("Cloud account created", "Now save its Cloud API config below.", "success");
+      }
     } catch (error) {
       toastError(error);
     }
@@ -611,6 +619,11 @@ async function loadChats() {
     if (chat.last_body) meta.push(chat.last_body);
     meta.push(formatTime(chat.last_at));
     if (chat.message_count !== undefined) meta.push(chat.message_count + " message(s)");
+    if (chat.last_inbound_at) {
+      meta.push(chat.window_open
+        ? "24h window open until " + formatTime(chat.window_expires_at)
+        : "24h window closed — template only");
+    }
     item.append(el("div", "chat-item-meta", meta.join(" · ")));
     item.addEventListener("click", () => selectChat(chat.chat_jid));
     return item;
@@ -734,6 +747,85 @@ async function markRead() {
   } catch (error) {
     toastError(error);
   }
+}
+
+/* ---------------- official cloud ---------------- */
+
+async function saveCloudConfig(event) {
+  event.preventDefault();
+  const accountId = $("cloud-account").value;
+  if (!accountId) { toast("No account selected", "Create a cloud account first.", "error"); return; }
+  const body = { phone_number_id: $("cloud-phone-number-id").value.trim() };
+  const waba = $("cloud-waba-id").value.trim();
+  if (waba) body.waba_id = waba;
+  for (const [id, key] of [["cloud-access-token", "access_token"],
+      ["cloud-app-secret", "app_secret"], ["cloud-verify-token", "verify_token"]]) {
+    const v = $(id).value.trim();
+    if (v) body[key] = v;
+  }
+  await withBusy($("cloud-form"), async () => {
+    try {
+      const view = await api("/api/v1/accounts/" + encodeURIComponent(accountId) + "/cloud",
+        { method: "PUT", body });
+      // Secrets are never rendered back; clear the password fields.
+      $("cloud-access-token").value = "";
+      $("cloud-app-secret").value = "";
+      $("cloud-verify-token").value = "";
+      $("cloud-status").textContent =
+        "Configured: phone_number_id " + view.phone_number_id +
+        ", token " + (view.access_token_last4 || "set") +
+        ", app secret " + (view.app_secret_set ? "set" : "NOT set") +
+        ", verify token " + (view.verify_token_set ? "set" : "NOT set") +
+        ". Webhook: /webhooks/meta";
+      toast("Cloud API config saved", accountId, "success");
+      await loadAccounts();
+    } catch (error) { toastError(error); }
+  });
+}
+
+async function loadCloudConfig() {
+  const accountId = $("cloud-account").value;
+  if (!accountId) return;
+  try {
+    const view = await api("/api/v1/accounts/" + encodeURIComponent(accountId) + "/cloud");
+    $("cloud-phone-number-id").value = view.phone_number_id || "";
+    $("cloud-waba-id").value = view.waba_id || "";
+    $("cloud-status").textContent =
+      "Current: token " + (view.access_token_last4 || "set") +
+      ", app secret " + (view.app_secret_set ? "set" : "NOT set") +
+      ", verify token " + (view.verify_token_set ? "set" : "NOT set") + ".";
+  } catch (error) {
+    $("cloud-status").textContent = "No Cloud API config saved for this account yet.";
+  }
+}
+
+async function sendTemplate(event) {
+  event.preventDefault();
+  const accountId = chatAccountId();
+  const to = $("send-to").value.trim();
+  if (!accountId || !to) {
+    toast("Recipient needed", "Fill the recipient field above first.", "error");
+    return;
+  }
+  const body = {
+    to,
+    name: $("template-name").value.trim(),
+    language: $("template-language").value.trim(),
+  };
+  const raw = $("template-components").value.trim();
+  if (raw) {
+    try { body.components = JSON.parse(raw); }
+    catch (e) { toast("Invalid components JSON", String(e), "error"); return; }
+  }
+  await withBusy($("template-form"), async () => {
+    try {
+      await api("/api/v1/accounts/" + encodeURIComponent(accountId) + "/messages/template",
+        { method: "POST", body });
+      toast("Template sent", body.name + " → " + to, "success");
+      await loadChats().catch(() => {});
+      await loadThread().catch(() => {});
+    } catch (error) { toastError(error); }
+  });
 }
 
 /* ---------------- calls ---------------- */
@@ -1233,6 +1325,9 @@ function init() {
     loadChats().then(() => loadThread()).catch(toastError);
   });
   $("send-form").addEventListener("submit", sendMessage);
+  $("template-form").addEventListener("submit", sendTemplate);
+  $("cloud-form").addEventListener("submit", saveCloudConfig);
+  $("cloud-load").addEventListener("click", () => loadCloudConfig().catch(toastError));
   $("presence-composing").addEventListener("click", () => sendPresence("composing"));
   $("presence-paused").addEventListener("click", () => sendPresence("paused"));
   $("mark-read").addEventListener("click", markRead);

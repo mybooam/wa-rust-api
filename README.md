@@ -32,8 +32,19 @@ This project is explicit about what is and is not proven:
   implemented in the adapter, but **they have not been proven against a real
   WhatsApp account in the session that produced this code**. Treat the real
   engine as experimental until you have verified it with your own test number.
-- **Media sending and presence/read receipts** work in mock mode; in the real
-  WhatsApp adapter they are **not yet implemented**.
+- **Official Cloud API engine (`engine: "cloud"`, per account)** is
+  implemented: send text/template/media-by-link, mark-read, typing
+  indicator, 24-hour window enforcement, Meta webhook ingestion
+  (verification handshake, `X-Hub-Signature-256`, dedupe by wamid, status
+  updates, inbound call events), and credentials encrypted at rest. It is
+  proven against a **local mock Graph API** in the test suite; it has
+  **not yet been proven against real Meta credentials** — verify with your
+  own Meta test number first (see docs/OFFICIAL-META.md). Official voice
+  media (Calling API WebRTC/SIP) is **not** implemented; inbound call
+  webhooks drive the call state machine only.
+- **Media sending and presence/read receipts** work in mock mode and on the
+  cloud engine; in the unofficial WhatsApp adapter they are **not yet
+  implemented**.
 - **Voice calls** are signaling only: starting, ringing, accepting, rejecting,
   and ending a call drive a state machine and fire webhooks. **There is no
   audio/media plane yet** — no WebRTC bridge to the browser, so you cannot
@@ -53,7 +64,9 @@ This project is explicit about what is and is not proven:
   API keys, Chatwoot configuration, and audit log. Live updates over
   Server-Sent Events. No CDN, no external assets, strict CSP
   (`script-src 'self'`).
-- **Multiple accounts**, each with its own session, chats, and calls.
+- **Multiple accounts**, each with its own engine (`mock`, unofficial
+  `whatsapp`, or official `cloud`), session/credentials, chats, and calls —
+  official and unofficial accounts can coexist.
 - **Messages**: send text or media (image/video/audio/document by URL, with
   caption), list chats, read conversation history, presence (typing) and
   read receipts.
@@ -172,7 +185,11 @@ variables in your process manager. Never commit a real `.env`.
 | --- | --- | --- |
 | `WA_BIND` | `127.0.0.1:8080` | Address and port to listen on. In Docker this is `0.0.0.0:8080` inside the container; keep the host binding on loopback and proxy TLS. |
 | `WA_DATA_DIR` | `./data` | Directory for account sessions and local state. Back this up; losing it means re-pairing accounts. |
-| `WA_ENGINE` | `mock` | `mock` (demo, no real WhatsApp) or `whatsapp` (requires a `--features whatsapp` build). |
+| `WA_ENGINE` | `mock` | Default engine for new accounts: `mock`, `whatsapp` (unofficial, requires `--features whatsapp`), or `cloud` (official). Per-account `engine` at creation overrides it. |
+| `WA_CLOUD_GRAPH_VERSION` | `v27.0` | Meta Graph API version for the cloud engine. |
+| `WA_CLOUD_GRAPH_BASE` | `https://graph.facebook.com` | Graph base URL. Non-Meta bases are rejected unless the next flag is set. |
+| `WA_CLOUD_ALLOW_CUSTOM_BASE` | `false` | Allow a custom Graph base (local mock/proxy). Tests only — SSRF risk. |
+| `WA_CLOUD_ENFORCE_WINDOW` | `true` | Enforce the official 24-hour window for free-form messages (templates always allowed). |
 | `WA_ADMIN_PASSWORD_HASH` | — | Argon2id hash of the dashboard admin password. Create it with `wa-rust-api hash-password`. |
 | `WA_ADMIN_TOKEN` | — | Alternative bootstrap admin credential. Prefer the password hash; remove after setup if unused. |
 | `WA_BOOTSTRAP_API_KEY` | — | API key accepted from first boot, for provisioning. Rotate into scoped keys and remove. |
@@ -232,7 +249,8 @@ accept a phone number in international format or a full JID.
 | Method | Path | Description |
 | --- | --- | --- |
 | GET | `/api/v1/accounts` | List accounts. |
-| POST | `/api/v1/accounts` | Create an account: `{"id"?, "name", "phone"?}`. |
+| POST | `/api/v1/accounts` | Create an account: `{"id"?, "name", "phone"?, "engine": "mock"\|"whatsapp"\|"cloud"}`. |
+| GET/PUT/DELETE | `/api/v1/accounts/{id}/cloud` | Official Cloud API config (admin). PUT: `{"phone_number_id", "waba_id"?, "access_token", "app_secret"?, "verify_token"?}`; secrets are encrypted at rest and only ever returned masked (last 4). Requires `WA_ENCRYPTION_KEY`. |
 | GET | `/api/v1/accounts/{id}` | Get one account. |
 | DELETE | `/api/v1/accounts/{id}` | Delete an account and its session. |
 | POST | `/api/v1/accounts/{id}/connect` | Start connecting / pairing. |
@@ -260,8 +278,9 @@ Account object:
 
 | Method | Path | Description |
 | --- | --- | --- |
-| POST | `/api/v1/accounts/{id}/messages` | Send text `{"to", "text"}` or media `{"to", "media_url", "kind": "image\|video\|audio\|document", "caption"?}`. |
-| GET | `/api/v1/accounts/{id}/chats` | List chats: `[{"chat_jid", "last_body", "last_at", "message_count"}]`. |
+| POST | `/api/v1/accounts/{id}/messages` | Send text `{"to", "text"}` or media `{"to", "media_url", "kind": "image\|video\|audio\|document", "caption"?}`. Optional `Idempotency-Key` header. On cloud accounts outside the 24h window: `409 window_closed`. |
+| POST | `/api/v1/accounts/{id}/messages/template` | Official cloud only: send approved template `{"to", "name", "language", "components"?}` (allowed outside the 24h window). |
+| GET | `/api/v1/accounts/{id}/chats` | List chats incl. `last_inbound_at`, `window_open`, `window_expires_at`. |
 | GET | `/api/v1/accounts/{id}/chats/{jid}/messages` | Message history for one chat (`{jid}` URL-encoded). |
 | POST | `/api/v1/accounts/{id}/presence` | `{"to", "state": "composing\|paused\|available\|unavailable"}`. |
 | POST | `/api/v1/accounts/{id}/read` | Mark read: `{"chat_jid", "message_id"?}`. |
@@ -315,9 +334,13 @@ and state, suitable for ringing a phone, logging, and webhook automation.
 | DELETE | `/api/v1/webhooks/{id}` | Delete a webhook. |
 | GET | `/api/v1/webhooks/{id}/deliveries` | Recent delivery attempts and results. |
 
-Event types: `message.received`, `message.sent`, `account.status`,
-`call.ringing`, `call.connected`, `call.ended`, `call.rejected`, and `*`
-(all events).
+Event types: `message.received`, `message.sent`, `message.status`
+(official delivery statuses), `account.status`, `call.ringing`,
+`call.connected`, `call.ended`, `call.rejected`, and `*` (all events).
+
+Meta's own webhook for cloud accounts is `GET|POST /webhooks/meta`
+(verification handshake + `X-Hub-Signature-256`-signed events; subscribe
+the `messages` and `calls` fields in your Meta app).
 
 Each delivery is a `POST` with a JSON body and these headers:
 
@@ -398,6 +421,7 @@ wa-rust-api HTTP instance (`WA_MCP_API_URL` + `WA_MCP_API_KEY`). Tools:
 | `list_accounts` | List WhatsApp accounts and their status. |
 | `list_chats` | List chats for an account. |
 | `send_message` | Send a text message. **Requires `WA_MCP_ALLOW_SEND=true`.** |
+| `send_template_message` | Send an approved template via a cloud account. **Requires `WA_MCP_ALLOW_SEND=true`.** |
 | `start_call` | Start call signaling. **Requires `WA_MCP_ALLOW_SEND=true`.** |
 | `end_call` | End a call. **Requires `WA_MCP_ALLOW_SEND=true`.** |
 | `list_webhooks` | List configured webhooks. |
@@ -454,7 +478,12 @@ Layanan WhatsApp — **akun bisa dibatasi atau diblokir permanen**. Gunakan
 nomor yang siap Anda relakan, dan untuk layanan pelanggan produksi gunakan
 platform resmi WhatsApp Business.
 
-**Status fitur:** mode `mock` (bawaan) adalah demo penuh tanpa akun WhatsApp
+**Status fitur:** engine resmi `cloud` (Meta Cloud API, per akun) sudah
+terimplementasi — kirim teks/template/media, jendela 24 jam, webhook Meta
+bertanda tangan + dedupe wamid, kredensial terenkripsi — terbukti melawan
+mock Graph API lokal di test suite, **belum terbukti dengan kredensial Meta
+asli**; uji dulu dengan test number Meta Anda (docs/OFFICIAL-META.md). Mode
+`mock` (bawaan) adalah demo penuh tanpa akun WhatsApp
 asli — pairing QR/pair-code, kirim pesan, pesan masuk simulasi, chat,
 panggilan, webhook, API key, Chatwoot, dan audit log semuanya jalan. Adapter
 `whatsapp` (feature `whatsapp`, whatsapp-rust 0.9) sudah mengimplementasikan

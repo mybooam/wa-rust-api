@@ -136,7 +136,17 @@ impl AppState {
         match self.cfg.engine {
             EngineKind::Mock => "mock",
             EngineKind::WhatsApp => "whatsapp",
+            EngineKind::Cloud => "cloud",
         }
+    }
+
+    /// Engine for a specific account (accounts carry their own engine, so
+    /// official `cloud` accounts can mix with mock/unofficial ones).
+    pub fn account_engine_str(&self, account_id: &str) -> String {
+        self.db
+            .get_account(account_id)
+            .map(|a| a.engine)
+            .unwrap_or_else(|| self.engine_kind_str().to_string())
     }
 
     pub fn get_or_create_engine(&self, account_id: &str) -> Result<Arc<dyn WaEngine>, String> {
@@ -148,19 +158,15 @@ impl AppState {
         {
             return Ok(e.clone());
         }
-        let engine: Arc<dyn WaEngine> = match self.cfg.engine {
-            EngineKind::Mock => {
-                let mock = Arc::new(MockEngine::new(
-                    account_id.to_string(),
-                    self.event_tx.clone(),
-                ));
-                self.mocks
-                    .write()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(account_id.to_string(), mock.clone());
-                mock
-            }
-            EngineKind::WhatsApp => {
+        let kind = self.account_engine_str(account_id);
+        let engine: Arc<dyn WaEngine> = match kind.as_str() {
+            "cloud" => Arc::new(crate::cloud::CloudEngine::new(
+                account_id.to_string(),
+                self.cfg.clone(),
+                self.db.clone(),
+                self.event_tx.clone(),
+            )),
+            "whatsapp" => {
                 #[cfg(feature = "whatsapp")]
                 {
                     Arc::new(crate::wa::WhatsAppEngine::new(
@@ -171,10 +177,19 @@ impl AppState {
                 }
                 #[cfg(not(feature = "whatsapp"))]
                 {
-                    return Err(
-                        "WA_ENGINE=whatsapp requires building with --features whatsapp".into(),
-                    );
+                    return Err("engine=whatsapp requires building with --features whatsapp".into());
                 }
+            }
+            _ => {
+                let mock = Arc::new(MockEngine::new(
+                    account_id.to_string(),
+                    self.event_tx.clone(),
+                ));
+                self.mocks
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(account_id.to_string(), mock.clone());
+                mock
             }
         };
         self.engines
@@ -316,32 +331,20 @@ impl AppState {
                 kind,
                 body,
             } => {
-                self.metrics
-                    .messages_received
-                    .fetch_add(1, Ordering::Relaxed);
-                let mut msg = Message {
+                let msg = Message {
                     id: 0,
                     account_id: account_id.clone(),
-                    chat_jid: chat_jid.clone(),
+                    chat_jid,
                     message_id,
                     direction: "incoming".into(),
                     kind,
                     body,
                     media_url: None,
                     status: "received".into(),
-                    origin: self.engine_kind_str().into(),
+                    origin: self.account_engine_str(&account_id),
                     created_at: crate::util::now_unix(),
                 };
-                msg.id = self.db.insert_message(&msg);
-                self.dispatch_event(
-                    "message.received",
-                    Some(&account_id),
-                    serde_json::to_value(&msg).unwrap_or_default(),
-                );
-                // Chatwoot forwarding is best-effort and must not block the
-                // event loop; it needs `self` as Arc, so it runs via a
-                // weak-free clone captured by the caller pattern below.
-                crate::chatwoot::forward_incoming_detached(self.clone(), msg);
+                self.handle_incoming_message(msg);
             }
             EngineEvent::CallState {
                 account_id,
@@ -362,6 +365,100 @@ impl AppState {
         }
     }
 
+    /// Persist an incoming message (dedupe by message_id — Meta retries
+    /// webhooks and batches up to 1000 entries), fan out `message.received`
+    /// and forward to Chatwoot. Returns false when it was a duplicate.
+    pub fn handle_incoming_message(self: &Arc<Self>, mut msg: Message) -> bool {
+        if self.db.message_exists(&msg.account_id, &msg.message_id) {
+            return false;
+        }
+        self.metrics
+            .messages_received
+            .fetch_add(1, Ordering::Relaxed);
+        msg.id = self.db.insert_message(&msg);
+        self.dispatch_event(
+            "message.received",
+            Some(&msg.account_id),
+            serde_json::to_value(&msg).unwrap_or_default(),
+        );
+        crate::chatwoot::forward_incoming_detached(self.clone(), msg);
+        true
+    }
+
+    /// Delivery-status update from the official webhook (sent/delivered/
+    /// read/failed for a wamid we sent).
+    pub fn handle_message_status(&self, account_id: &str, message_id: &str, status: &str) {
+        let updated = self
+            .db
+            .update_message_status(account_id, message_id, status);
+        self.dispatch_event(
+            "message.status",
+            Some(account_id),
+            serde_json::json!({
+                "message_id": message_id, "status": status, "known": updated,
+            }),
+        );
+    }
+
+    /// Official-engine 24h window guard for free-form messages.
+    pub fn check_cloud_window(&self, account_id: &str, to_jid: &str) -> Result<(), String> {
+        if self.account_engine_str(account_id) != "cloud" || !self.cfg.cloud_enforce_window {
+            return Ok(());
+        }
+        let open = self
+            .db
+            .last_inbound_at(account_id, to_jid)
+            .map(|t| t + 86_400 > crate::util::now_unix())
+            .unwrap_or(false);
+        if open {
+            Ok(())
+        } else {
+            Err(
+                "window_closed: the 24-hour customer service window is closed for this                  recipient; send an approved template via                  POST /api/v1/accounts/{id}/messages/template instead"
+                    .into(),
+            )
+        }
+    }
+
+    /// Send an approved template message (official cloud engine only;
+    /// allowed outside the 24h window).
+    pub async fn send_template(
+        &self,
+        account_id: &str,
+        to_jid: &str,
+        name: &str,
+        language: &str,
+        components: Option<serde_json::Value>,
+        origin: &str,
+    ) -> Result<Message, String> {
+        // Templates are allowed outside the 24h window: no window check.
+        let engine = self.get_or_create_engine(account_id)?;
+        let message_id = engine
+            .send_template(to_jid, name, language, components)
+            .await?;
+        self.metrics.messages_sent.fetch_add(1, Ordering::Relaxed);
+        let mut msg = Message {
+            id: 0,
+            account_id: account_id.to_string(),
+            chat_jid: to_jid.to_string(),
+            message_id,
+            direction: "outgoing".into(),
+            kind: "template".into(),
+            body: Some(format!("template:{name}:{language}")),
+            media_url: None,
+            status: "sent".into(),
+            origin: origin.to_string(),
+            created_at: crate::util::now_unix(),
+        };
+        msg.id = self.db.insert_message(&msg);
+        self.dispatch_event(
+            "message.sent",
+            Some(account_id),
+            serde_json::to_value(&msg).unwrap_or_default(),
+        );
+        Ok(msg)
+    }
+
     /// Send a text/media message through the account engine, persist it and
     /// fan out `message.sent`. Shared by REST, Chatwoot and MCP paths.
     pub async fn send_message(
@@ -372,6 +469,7 @@ impl AppState {
         media: Option<(&str, &str, Option<&str>)>, // (kind, url, caption)
         origin: &str,
     ) -> Result<Message, String> {
+        self.check_cloud_window(account_id, to_jid)?;
         let engine = self.get_or_create_engine(account_id)?;
         let (kind, body, media_url, message_id) = match (text, media) {
             (Some(t), _) => {
@@ -379,19 +477,26 @@ impl AppState {
                 ("text".to_string(), Some(t.to_string()), None, id)
             }
             (None, Some((k, url, caption))) => {
-                // Validate the media URL is fetchable and public before we
-                // hand it to WhatsApp (SSRF guard + size cap).
-                crate::http_client::guarded_request(
-                    "GET",
-                    url,
-                    &[],
-                    None,
-                    self.cfg.allow_private_webhooks,
-                    std::time::Duration::from_secs(15),
-                    16 * 1024 * 1024,
-                )
-                .await
-                .map_err(|e| format!("media URL rejected: {e}"))?;
+                if self.account_engine_str(account_id) == "cloud" {
+                    // Meta fetches the link itself; we only validate it is a
+                    // public https URL (SSRF guard), no local download.
+                    crate::http_client::validate_outbound_url(url, self.cfg.allow_private_webhooks)
+                        .map_err(|e| format!("media URL rejected: {e}"))?;
+                } else {
+                    // Validate the media URL is fetchable and public before we
+                    // hand it to WhatsApp (SSRF guard + size cap).
+                    crate::http_client::guarded_request(
+                        "GET",
+                        url,
+                        &[],
+                        None,
+                        self.cfg.allow_private_webhooks,
+                        std::time::Duration::from_secs(15),
+                        16 * 1024 * 1024,
+                    )
+                    .await
+                    .map_err(|e| format!("media URL rejected: {e}"))?;
+                }
                 let id = engine.send_media(to_jid, k, url, caption).await?;
                 (
                     k.to_string(),

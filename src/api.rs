@@ -1,6 +1,6 @@
 //! HTTP layer: REST API, embedded UI, auth, rate limiting, security headers.
 
-use crate::db::{Account, ApiKeyRow, ChatwootConfigRow, Webhook};
+use crate::db::{Account, ApiKeyRow, ChatwootConfigRow, CloudConfigRow, Webhook};
 use crate::state::AppState;
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -101,6 +101,15 @@ impl ApiError {
             "insufficient scope for this operation",
             req_id,
         )
+    }
+    /// Map engine error strings to precise HTTP semantics: a closed 24h
+    /// window is a 409 the caller can act on (send a template instead).
+    fn engine(msg: String, req_id: &str) -> Self {
+        if let Some(rest) = msg.strip_prefix("window_closed:") {
+            Self::new(StatusCode::CONFLICT, "window_closed", rest.trim(), req_id)
+        } else {
+            Self::unprocessable(msg, req_id)
+        }
     }
     fn unprocessable(msg: String, req_id: &str) -> Self {
         Self::new(
@@ -341,6 +350,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/accounts/{id}/mock/scan", post(mock_scan))
         .route("/accounts/{id}/mock/incoming", post(mock_incoming))
         .route("/accounts/{id}/messages", post(send_message))
+        .route("/accounts/{id}/messages/template", post(send_template))
+        .route(
+            "/accounts/{id}/cloud",
+            get(get_cloud_config)
+                .put(put_cloud_config)
+                .delete(delete_cloud_config),
+        )
         .route("/accounts/{id}/chats", get(list_chats))
         .route("/accounts/{id}/chats/{jid}/messages", get(list_messages))
         .route("/accounts/{id}/presence", post(presence))
@@ -375,8 +391,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/chatwoot/webhook", post(chatwoot_webhook))
+        .route(
+            "/webhooks/meta",
+            get(meta_webhook_get).post(meta_webhook_post),
+        )
         .nest("/api/v1", api)
-        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(5 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             request_id_and_metrics,
@@ -587,6 +607,9 @@ struct CreateAccount {
     id: Option<String>,
     name: String,
     phone: Option<String>,
+    /// mock | whatsapp | cloud (default: WA_ENGINE). Per-account, so
+    /// official and unofficial accounts can coexist.
+    engine: Option<String>,
 }
 
 async fn create_account(
@@ -618,13 +641,23 @@ async fn create_account(
             &ctx.req_id,
         ));
     }
+    let engine = match body.engine.as_deref() {
+        None => state.engine_kind_str().to_string(),
+        Some(e @ ("mock" | "whatsapp" | "cloud")) => e.to_string(),
+        Some(_) => {
+            return Err(ApiError::bad(
+                "engine must be mock|whatsapp|cloud",
+                &ctx.req_id,
+            ))
+        }
+    };
     let now = crate::util::now_unix();
     let account = Account {
         id: id.clone(),
         name: body.name,
         phone: body.phone,
         status: "disconnected".into(),
-        engine: state.engine_kind_str().into(),
+        engine,
         created_at: now,
         updated_at: now,
     };
@@ -650,7 +683,15 @@ async fn get_account(
         .db
         .get_account(&id)
         .ok_or_else(|| ApiError::not_found("account not found", &ctx.req_id))?;
+    let official = account.engine == "cloud";
     let mut out = serde_json::to_value(account).unwrap();
+    out["official"] = serde_json::json!(official);
+    if official {
+        out["cloud_config"] = match state.db.get_cloud_config(&id) {
+            Some(row) => crate::cloud::cloud_config_view(&state.cfg, &row),
+            None => serde_json::Value::Null,
+        };
+    }
     if let Some(engine) = state
         .engines
         .read()
@@ -754,7 +795,8 @@ async fn account_qr(
         "status": account.status,
         "qr_payload": payload,
         "qr_svg": svg,
-        "demo": state.engine_kind_str() == "mock",
+        "demo": account.engine == "mock",
+        "engine": account.engine,
     })))
 }
 
@@ -866,6 +908,7 @@ async fn send_message(
     State(state): State<Arc<AppState>>,
     ctx: Ctx,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<SendMessage>,
 ) -> ApiResult<Response> {
     require(&ctx, Scope::Write)?;
@@ -900,15 +943,297 @@ async fn send_message(
     if body.text.is_none() && media.is_none() {
         return Err(ApiError::bad("text or media_url is required", &ctx.req_id));
     }
+    // Optional client idempotency: a retried request with the same
+    // Idempotency-Key returns the original message instead of sending
+    // (and, on the official engine, paying) twice.
+    let idem_key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty() && v.len() <= 128)
+        .map(|v| format!("{id}:{v}"));
+    if let Some(key) = &idem_key {
+        if let Some(existing) = state.db.idempotency_lookup(key) {
+            return Ok((
+                StatusCode::OK,
+                Json(serde_json::to_value(existing).unwrap()),
+            )
+                .into_response());
+        }
+    }
     let msg = state
         .send_message(&id, &to, body.text.as_deref(), media, "api")
         .await
-        .map_err(|e| ApiError::unprocessable(e, &ctx.req_id))?;
+        .map_err(|e| ApiError::engine(e, &ctx.req_id))?;
+    if let Some(key) = &idem_key {
+        state.db.idempotency_store(key, &id, msg.id);
+    }
     Ok((
         StatusCode::CREATED,
         Json(serde_json::to_value(msg).unwrap()),
     )
         .into_response())
+}
+
+// ---------- official cloud config + template + Meta webhook ----------
+
+async fn get_cloud_config(
+    State(state): State<Arc<AppState>>,
+    ctx: Ctx,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require(&ctx, Scope::Admin)?;
+    must_account(&state, &ctx, &id)?;
+    match state.db.get_cloud_config(&id) {
+        Some(row) => Ok(Json(crate::cloud::cloud_config_view(&state.cfg, &row))),
+        None => Err(ApiError::not_found(
+            "cloud config not set for this account",
+            &ctx.req_id,
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+struct PutCloudConfig {
+    phone_number_id: String,
+    waba_id: Option<String>,
+    /// Omit to keep the stored secret (rotation is explicit).
+    access_token: Option<String>,
+    app_secret: Option<String>,
+    verify_token: Option<String>,
+}
+
+async fn put_cloud_config(
+    State(state): State<Arc<AppState>>,
+    ctx: Ctx,
+    Path(id): Path<String>,
+    Json(body): Json<PutCloudConfig>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require(&ctx, Scope::Admin)?;
+    let account = must_account(&state, &ctx, &id)?;
+    let phone_number_id = body.phone_number_id.trim().to_string();
+    if phone_number_id.is_empty()
+        || phone_number_id.len() > 32
+        || !phone_number_id.chars().all(|c| c.is_ascii_digit())
+    {
+        return Err(ApiError::bad(
+            "phone_number_id must be the numeric Meta phone number ID",
+            &ctx.req_id,
+        ));
+    }
+    if let Some(other) = state.db.cloud_config_by_phone_number_id(&phone_number_id) {
+        if other.account_id != id {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "conflict",
+                "phone_number_id is already configured on another account",
+                &ctx.req_id,
+            ));
+        }
+    }
+    let existing = state.db.get_cloud_config(&id);
+    let encrypt =
+        |plain: &Option<String>, old: Option<String>| -> Result<Option<String>, ApiError> {
+            match plain {
+                Some(p) if !p.trim().is_empty() => {
+                    crate::config::encrypt_secret_strict(&state.cfg, p.trim())
+                        .map(Some)
+                        .map_err(|e| ApiError::unprocessable(e, &ctx.req_id))
+                }
+                _ => Ok(old),
+            }
+        };
+    let access_token_stored = encrypt(
+        &body.access_token,
+        existing.as_ref().map(|r| r.access_token_stored.clone()),
+    )?
+    .ok_or_else(|| {
+        ApiError::bad(
+            "access_token is required when configuring cloud for the first time",
+            &ctx.req_id,
+        )
+    })?;
+    let now = crate::util::now_unix();
+    let row = CloudConfigRow {
+        account_id: id.clone(),
+        phone_number_id,
+        waba_id: body
+            .waba_id
+            .map(|w| w.trim().to_string())
+            .filter(|w| !w.is_empty())
+            .or_else(|| existing.as_ref().and_then(|r| r.waba_id.clone())),
+        access_token_stored,
+        app_secret_stored: encrypt(
+            &body.app_secret,
+            existing.as_ref().and_then(|r| r.app_secret_stored.clone()),
+        )?,
+        verify_token_stored: encrypt(
+            &body.verify_token,
+            existing
+                .as_ref()
+                .and_then(|r| r.verify_token_stored.clone()),
+        )?,
+        created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(now),
+        updated_at: now,
+    };
+    state
+        .db
+        .upsert_cloud_config(&row)
+        .map_err(|e| ApiError::unprocessable(e, &ctx.req_id))?;
+    if account.engine != "cloud" {
+        state.db.set_account_engine(&id, "cloud");
+        state.drop_engine(&id);
+    }
+    state.db.set_account_status(&id, "connected");
+    state.db.audit(&ctx.auth.actor, "cloud.config", Some(&id));
+    Ok(Json(crate::cloud::cloud_config_view(&state.cfg, &row)))
+}
+
+async fn delete_cloud_config(
+    State(state): State<Arc<AppState>>,
+    ctx: Ctx,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require(&ctx, Scope::Admin)?;
+    must_account(&state, &ctx, &id)?;
+    if !state.db.delete_cloud_config(&id) {
+        return Err(ApiError::not_found(
+            "cloud config not set for this account",
+            &ctx.req_id,
+        ));
+    }
+    state.db.set_account_status(&id, "disconnected");
+    state
+        .db
+        .audit(&ctx.auth.actor, "cloud.config.delete", Some(&id));
+    Ok(Json(serde_json::json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct SendTemplate {
+    to: String,
+    name: String,
+    language: String,
+    components: Option<serde_json::Value>,
+}
+
+async fn send_template(
+    State(state): State<Arc<AppState>>,
+    ctx: Ctx,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<SendTemplate>,
+) -> ApiResult<Response> {
+    require(&ctx, Scope::Write)?;
+    let account = must_account(&state, &ctx, &id)?;
+    if account.engine != "cloud" {
+        return Err(ApiError::bad(
+            "template messages require an official cloud account",
+            &ctx.req_id,
+        ));
+    }
+    let to = crate::util::normalize_jid(&body.to)
+        .ok_or_else(|| ApiError::bad("invalid recipient number/JID", &ctx.req_id))?;
+    let name_ok = !body.name.is_empty()
+        && body.name.len() <= 512
+        && body
+            .name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if !name_ok {
+        return Err(ApiError::bad(
+            "template name must be lowercase [a-z0-9_]",
+            &ctx.req_id,
+        ));
+    }
+    let lang_ok = (2..=16).contains(&body.language.len())
+        && body
+            .language
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if !lang_ok {
+        return Err(ApiError::bad(
+            "language must be a code like en_US or id",
+            &ctx.req_id,
+        ));
+    }
+    if let Some(c) = &body.components {
+        if !c.is_array() {
+            return Err(ApiError::bad(
+                "components must be an array (Meta template components)",
+                &ctx.req_id,
+            ));
+        }
+    }
+    let idem_key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty() && v.len() <= 128)
+        .map(|v| format!("{id}:template:{v}"));
+    if let Some(key) = &idem_key {
+        if let Some(existing) = state.db.idempotency_lookup(key) {
+            return Ok((
+                StatusCode::OK,
+                Json(serde_json::to_value(existing).unwrap()),
+            )
+                .into_response());
+        }
+    }
+    let msg = state
+        .send_template(&id, &to, &body.name, &body.language, body.components, "api")
+        .await
+        .map_err(|e| ApiError::engine(e, &ctx.req_id))?;
+    if let Some(key) = &idem_key {
+        state.db.idempotency_store(key, &id, msg.id);
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(msg).unwrap()),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct MetaVerifyQuery {
+    #[serde(rename = "hub.mode")]
+    mode: Option<String>,
+    #[serde(rename = "hub.verify_token")]
+    verify_token: Option<String>,
+    #[serde(rename = "hub.challenge")]
+    challenge: Option<String>,
+}
+
+async fn meta_webhook_get(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<MetaVerifyQuery>,
+) -> Response {
+    let (status, body) = crate::cloud::meta_webhook_verify(
+        &state,
+        q.mode.as_deref(),
+        q.verify_token.as_deref(),
+        q.challenge.as_deref(),
+    );
+    (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
+async fn meta_webhook_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let sig = headers
+        .get("x-hub-signature-256")
+        .and_then(|v| v.to_str().ok());
+    let (status, json) = crate::cloud::meta_webhook_post(&state, sig, &body);
+    (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+        Json(json),
+    )
+        .into_response()
 }
 
 async fn list_chats(
@@ -1091,6 +1416,7 @@ async fn call_accept(
 const WEBHOOK_EVENTS: &[&str] = &[
     "message.received",
     "message.sent",
+    "message.status",
     "account.status",
     "call.ringing",
     "call.connected",

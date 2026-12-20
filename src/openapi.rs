@@ -39,7 +39,27 @@ pub fn spec() -> serde_json::Value {
             "/accounts/{id}/messages",
             "Send text {to,text} or media {to,media_url,kind,caption?}",
         ),
-        ("get", "/accounts/{id}/chats", "List chats"),
+        (
+            "post",
+            "/accounts/{id}/messages/template",
+            "Send approved template (official cloud) {to,name,language,components?}; Idempotency-Key header supported",
+        ),
+        (
+            "get",
+            "/accounts/{id}/cloud",
+            "Official Cloud API config, masked secrets (admin)",
+        ),
+        (
+            "put",
+            "/accounts/{id}/cloud",
+            "Set official Cloud API config {phone_number_id,waba_id?,access_token,app_secret?,verify_token?} (admin)",
+        ),
+        (
+            "delete",
+            "/accounts/{id}/cloud",
+            "Delete official Cloud API config (admin)",
+        ),
+        ("get", "/accounts/{id}/chats", "List chats (incl. 24h window state)"),
         (
             "get",
             "/accounts/{id}/chats/{jid}/messages",
@@ -98,7 +118,8 @@ pub fn spec() -> serde_json::Value {
                 "401": {"description": "Unauthorized"},
                 "403": {"description": "Insufficient scope"},
                 "404": {"description": "Not found"},
-                "422": {"description": "Engine error"},
+                "409": {"description": "Conflict / 24h window_closed (send a template)"},
+                "422": {"description": "Engine error (incl. mapped Meta Graph errors)"},
                 "429": {"description": "Rate limited"}
             }
         });
@@ -123,7 +144,7 @@ pub fn spec() -> serde_json::Value {
                     "id": {"type": "string"}, "name": {"type": "string"},
                     "phone": {"type": ["string", "null"]},
                     "status": {"enum": ["disconnected", "pairing", "connected", "logged_out"]},
-                    "engine": {"enum": ["mock", "whatsapp"]},
+                    "engine": {"enum": ["mock", "whatsapp", "cloud"]}, "official": {"type": "boolean"},
                     "created_at": {"type": "integer"}, "updated_at": {"type": "integer"}}},
                 "Message": {"type": "object", "properties": {
                     "id": {"type": "integer"}, "account_id": {"type": "string"},

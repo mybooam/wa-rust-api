@@ -97,3 +97,18 @@ These are **not** handled for you:
 
 Only the latest release / `main` branch receives security fixes. There are
 no long-term support branches.
+
+
+## Official Cloud API credentials
+
+Cloud account access tokens and app secrets are stored AES-256-GCM
+encrypted; saving them is refused when `WA_ENCRYPTION_KEY` is unset, and
+the API/UI only ever return the last 4 characters. Meta webhooks
+(`/webhooks/meta`) fail closed: unknown `phone_number_id`, missing app
+secret, or a bad `X-Hub-Signature-256` are rejected before any event is
+processed. The Graph base URL is pinned to `https://graph.facebook.com`
+unless `WA_CLOUD_ALLOW_CUSTOM_BASE=true` (tests/proxies only). Treat the
+access token like a password: use a system-user token scoped to one WABA,
+rotate it if leaked, and remember every template/conversation is billed by
+Meta — the `Idempotency-Key` header and no-retry-on-4xx policy exist to
+avoid double-paid sends.

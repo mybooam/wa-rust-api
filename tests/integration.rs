@@ -29,6 +29,7 @@ fn free_port() -> u16 {
         .port()
 }
 
+#[allow(clippy::zombie_processes)] // Server::drop kills + waits
 async fn start_server(extra_env: &[(&str, &str)]) -> Server {
     let port = free_port();
     let data_dir =
@@ -521,8 +522,452 @@ fn mcp_stdio_tools_list_and_guard() {
     );
     assert!(text.contains("list_accounts"), "{text}");
     assert!(text.contains("send_message"), "{text}");
+    assert!(text.contains("send_template_message"), "{text}");
     // Mutating tool refused without WA_MCP_ALLOW_SEND=true.
     assert!(text.contains("WA_MCP_ALLOW_SEND"), "{text}");
     assert!(text.contains("\"isError\":true"), "{text}");
     let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn cloud_engine_official_flow() {
+    // Mock Meta Graph API recording (auth, body) and scripting failures
+    // by message text: "fail400" -> Meta 4xx, "fail500" -> 500 twice then OK.
+    let graph_calls: Arc<Mutex<Vec<(String, serde_json::Value)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let gc = graph_calls.clone();
+    let fail500_seen = Arc::new(Mutex::new(0u32));
+    let fs = fail500_seen.clone();
+    let app = axum::Router::new().route(
+        "/v27.0/{phone_number_id}/messages",
+        axum::routing::post(
+            move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                let gc = gc.clone();
+                let fs = fs.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    gc.lock().unwrap().push((auth, json.clone()));
+                    let text = json
+                        .get("text")
+                        .and_then(|t| t.get("body"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if text == "fail400" {
+                        return (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            axum::Json(serde_json::json!({"error": {
+                                "message": "Re-engagement message",
+                                "type": "OAuthException", "code": 131047,
+                                "error_subcode": 0, "fbtrace_id": "trace400"
+                            }})),
+                        );
+                    }
+                    if text == "fail500" {
+                        let mut n = fs.lock().unwrap();
+                        *n += 1;
+                        if *n < 3 {
+                            return (
+                                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                axum::Json(serde_json::json!({"error": {
+                                    "message": "boom", "code": 1, "fbtrace_id": "trace500"
+                                }})),
+                            );
+                        }
+                    }
+                    let n = gc.lock().unwrap().len();
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "messaging_product": "whatsapp",
+                            "contacts": [{"input": "+6281234567890", "wa_id": "6281234567890"}],
+                            "messages": [{"id": format!("wamid.out{n}")}]
+                        })),
+                    )
+                }
+            },
+        ),
+    );
+    let graph_port = free_port();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", graph_port))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let server = start_server(&[
+        (
+            "WA_ENCRYPTION_KEY",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ),
+        (
+            "WA_CLOUD_GRAPH_BASE",
+            &format!("http://127.0.0.1:{graph_port}"),
+        ),
+        ("WA_CLOUD_ALLOW_CUSTOM_BASE", "true"),
+        ("WA_CLOUD_RETRY_BASE_MS", "10"),
+    ])
+    .await;
+
+    // Create official account + config; secrets masked, never echoed.
+    let (status, account) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts",
+        Some(serde_json::json!({"id": "official", "name": "Official", "engine": "cloud"})),
+    )
+    .await;
+    assert_eq!(status, 201);
+    assert_eq!(account["engine"], "cloud");
+    let (status, view) = api(
+        &server,
+        "PUT",
+        "/api/v1/accounts/official/cloud",
+        Some(serde_json::json!({
+            "phone_number_id": "111222333",
+            "waba_id": "444555666",
+            "access_token": "SECRETTOKEN1234",
+            "app_secret": "app-secret-xyz",
+            "verify_token": "verify-me-123"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["official"], true);
+    assert_eq!(view["access_token_last4"], "…1234");
+    assert!(!view.to_string().contains("SECRETTOKEN1234"));
+    assert!(!view.to_string().contains("app-secret-xyz"));
+    let (status, view) = api(&server, "GET", "/api/v1/accounts/official/cloud", None).await;
+    assert_eq!(status, 200);
+    assert!(!view.to_string().contains("SECRETTOKEN"));
+
+    // Meta webhook verification handshake.
+    let resp = client()
+        .get(format!(
+            "{}/webhooks/meta?hub.mode=subscribe&hub.verify_token=verify-me-123&hub.challenge=CH42",
+            server.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(resp.text().await.unwrap(), "CH42");
+    let resp = client()
+        .get(format!(
+            "{}/webhooks/meta?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=CH42",
+            server.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 403);
+
+    // Free-form text outside the 24h window: 409, Graph never called.
+    let (status, err) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/official/messages",
+        Some(serde_json::json!({"to": "6281234567890", "text": "hello"})),
+    )
+    .await;
+    assert_eq!(status, 409, "{err}");
+    assert_eq!(err["error"]["code"], "window_closed");
+    assert_eq!(graph_calls.lock().unwrap().len(), 0);
+
+    // Template works outside the window; idempotency prevents double-send.
+    let send_template = |key: &str| {
+        let base = server.base.clone();
+        let key = key.to_string();
+        async move {
+            let resp = client()
+                .post(format!("{base}/api/v1/accounts/official/messages/template"))
+                .header("authorization", format!("Bearer {ADMIN_KEY}"))
+                .header("idempotency-key", key)
+                .json(&serde_json::json!({
+                    "to": "6281234567890", "name": "hello_world", "language": "en_US"
+                }))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            let json: serde_json::Value = resp.json().await.unwrap();
+            (status, json)
+        }
+    };
+    let (status, msg) = send_template("tpl-1").await;
+    assert_eq!(status, 201, "{msg}");
+    assert!(msg["message_id"].as_str().unwrap().starts_with("wamid."));
+    let template_wamid = msg["message_id"].as_str().unwrap().to_string();
+    let (status, again) = send_template("tpl-1").await;
+    assert_eq!(status, 200);
+    assert_eq!(again["message_id"], template_wamid);
+    {
+        let calls = graph_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "idempotent retry must not re-send");
+        assert_eq!(calls[0].0, "Bearer SECRETTOKEN1234");
+        assert_eq!(calls[0].1["type"], "template");
+        assert_eq!(calls[0].1["to"], "+6281234567890");
+        assert_eq!(calls[0].1["template"]["name"], "hello_world");
+        assert_eq!(calls[0].1["template"]["language"]["code"], "en_US");
+    }
+
+    // Inbound Meta webhook: bad signature 401, good signature stored,
+    // duplicate delivery deduped by wamid.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let payload = serde_json::json!({
+        "object": "whatsapp_business_account",
+        "entry": [{"id": "444555666", "changes": [{
+            "field": "messages",
+            "value": {
+                "messaging_product": "whatsapp",
+                "metadata": {"display_phone_number": "15550001", "phone_number_id": "111222333"},
+                "contacts": [{"profile": {"name": "Budi"}, "wa_id": "6281234567890"}],
+                "messages": [{
+                    "from": "6281234567890", "id": "wamid.in1",
+                    "timestamp": now.to_string(), "type": "text",
+                    "text": {"body": "halo resmi"}
+                }]
+            }
+        }]}]
+    });
+    let body = serde_json::to_vec(&payload).unwrap();
+    let sign = |secret: &[u8], body: &[u8]| -> String {
+        use hmac::Mac;
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret).unwrap();
+        mac.update(body);
+        let hex: String = mac
+            .finalize()
+            .into_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("sha256={hex}")
+    };
+    let post_meta = |sig: String, body: Vec<u8>| {
+        let base = server.base.clone();
+        async move {
+            let resp = client()
+                .post(format!("{base}/webhooks/meta"))
+                .header("content-type", "application/json")
+                .header("x-hub-signature-256", sig)
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            let json: serde_json::Value = resp.json().await.unwrap_or_default();
+            (status, json)
+        }
+    };
+    let (status, _) = post_meta(sign(b"wrong-secret", &body), body.clone()).await;
+    assert_eq!(status, 401);
+    let (status, res) = post_meta(sign(b"app-secret-xyz", &body), body.clone()).await;
+    assert_eq!(status, 200, "{res}");
+    assert_eq!(res["processed"]["messages"], 1);
+    let (status, res) = post_meta(sign(b"app-secret-xyz", &body), body.clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(res["processed"]["duplicates"], 1);
+
+    // Window now open: chats show it, free-form text sends.
+    let (_, chats) = api(&server, "GET", "/api/v1/accounts/official/chats", None).await;
+    assert_eq!(chats[0]["window_open"], true);
+    let (status, msg) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/official/messages",
+        Some(serde_json::json!({"to": "6281234567890", "text": "balasan resmi"})),
+    )
+    .await;
+    assert_eq!(status, 201, "{msg}");
+
+    // Meta 4xx: mapped error, exactly one Graph call (no retry).
+    let before = graph_calls.lock().unwrap().len();
+    let (status, err) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/official/messages",
+        Some(serde_json::json!({"to": "6281234567890", "text": "fail400"})),
+    )
+    .await;
+    assert_eq!(status, 422);
+    assert!(err["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("code=131047"));
+    assert!(!err.to_string().contains("SECRETTOKEN"));
+    assert_eq!(graph_calls.lock().unwrap().len(), before + 1);
+
+    // Meta 5xx: bounded retry then success (3 Graph calls).
+    let (status, _) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/official/messages",
+        Some(serde_json::json!({"to": "6281234567890", "text": "fail500"})),
+    )
+    .await;
+    assert_eq!(status, 201);
+    assert_eq!(graph_calls.lock().unwrap().len(), before + 1 + 3);
+
+    // Media by link, mark-read and typing indicator payloads.
+    let (status, _) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/official/messages",
+        Some(serde_json::json!({
+            "to": "6281234567890", "kind": "image",
+            "media_url": "https://example.com/photo.jpg", "caption": "foto"
+        })),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let (status, _) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/official/read",
+        Some(serde_json::json!({"chat_jid": "6281234567890@s.whatsapp.net"})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/official/presence",
+        Some(serde_json::json!({"to": "6281234567890", "state": "composing"})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    {
+        let calls = graph_calls.lock().unwrap();
+        let bodies: Vec<&serde_json::Value> = calls.iter().map(|c| &c.1).collect();
+        assert!(bodies.iter().any(|b| b["type"] == "image"
+            && b["image"]["link"] == "https://example.com/photo.jpg"
+            && b["image"]["caption"] == "foto"));
+        assert!(bodies
+            .iter()
+            .any(|b| b["status"] == "read" && b["message_id"] == "wamid.in1"));
+        assert!(bodies
+            .iter()
+            .any(|b| b["typing_indicator"]["type"] == "text"));
+    }
+
+    // Status webhook updates the template message to delivered.
+    let payload = serde_json::json!({
+        "object": "whatsapp_business_account",
+        "entry": [{"id": "444555666", "changes": [{
+            "field": "messages",
+            "value": {
+                "metadata": {"phone_number_id": "111222333"},
+                "statuses": [{
+                    "id": template_wamid, "status": "delivered",
+                    "timestamp": now.to_string(), "recipient_id": "6281234567890"
+                }]
+            }
+        }]}]
+    });
+    let body = serde_json::to_vec(&payload).unwrap();
+    let (status, res) = post_meta(sign(b"app-secret-xyz", &body), body).await;
+    assert_eq!(status, 200);
+    assert_eq!(res["processed"]["statuses"], 1);
+    let (_, messages) = api(
+        &server,
+        "GET",
+        "/api/v1/accounts/official/chats/6281234567890%40s.whatsapp.net/messages",
+        None,
+    )
+    .await;
+    let arr = messages.as_array().unwrap();
+    assert!(arr
+        .iter()
+        .any(|m| m["message_id"] == template_wamid && m["status"] == "delivered"));
+    assert_eq!(
+        arr.iter()
+            .filter(|m| m["message_id"] == "wamid.in1")
+            .count(),
+        1,
+        "duplicate webhook must not duplicate the message"
+    );
+
+    // Inbound official call webhook drives the call state machine.
+    let call_payload = |event: &str| {
+        serde_json::to_vec(&serde_json::json!({
+            "object": "whatsapp_business_account",
+            "entry": [{"id": "444555666", "changes": [{
+                "field": "calls",
+                "value": {
+                    "metadata": {"phone_number_id": "111222333"},
+                    "calls": [{"id": "call-meta-1", "from": "6281234567890",
+                               "to": "15550001", "event": event,
+                               "timestamp": now.to_string()}]
+                }
+            }]}]
+        }))
+        .unwrap()
+    };
+    let body = call_payload("connect");
+    let (status, res) = post_meta(sign(b"app-secret-xyz", &body), body).await;
+    assert_eq!(status, 200);
+    assert_eq!(res["processed"]["calls"], 1);
+    let (_, calls) = api(&server, "GET", "/api/v1/accounts/official/calls", None).await;
+    assert_eq!(calls[0]["id"], "call-meta-1");
+    assert_eq!(calls[0]["state"], "ringing");
+    assert_eq!(calls[0]["direction"], "incoming");
+    let body = call_payload("terminate");
+    let (status, _) = post_meta(sign(b"app-secret-xyz", &body), body).await;
+    assert_eq!(status, 200);
+    let (_, calls) = api(&server, "GET", "/api/v1/accounts/official/calls", None).await;
+    assert_eq!(calls[0]["state"], "ended");
+
+    // Routing: a second cloud account receives only its own number's events.
+    let (status, _) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts",
+        Some(serde_json::json!({"id": "official2", "name": "Official 2", "engine": "cloud"})),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let (status, _) = api(
+        &server,
+        "PUT",
+        "/api/v1/accounts/official2/cloud",
+        Some(serde_json::json!({
+            "phone_number_id": "999888777", "access_token": "TOKEN2SECRET",
+            "app_secret": "app-secret-2", "verify_token": "verify-2"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let payload = serde_json::json!({
+        "object": "whatsapp_business_account",
+        "entry": [{"id": "x", "changes": [{
+            "field": "messages",
+            "value": {
+                "metadata": {"phone_number_id": "999888777"},
+                "messages": [{
+                    "from": "628999888777", "id": "wamid.in2",
+                    "timestamp": now.to_string(), "type": "text",
+                    "text": {"body": "untuk akun dua"}
+                }]
+            }
+        }]}]
+    });
+    let body = serde_json::to_vec(&payload).unwrap();
+    let (status, _) = post_meta(sign(b"app-secret-2", &body), body).await;
+    assert_eq!(status, 200);
+    let (_, chats2) = api(&server, "GET", "/api/v1/accounts/official2/chats", None).await;
+    assert_eq!(chats2.as_array().unwrap().len(), 1);
+    assert_eq!(chats2[0]["last_body"], "untuk akun dua");
+
+    // Audit log never contains the access token.
+    let (_, audit) = api(&server, "GET", "/api/v1/audit?limit=100", None).await;
+    assert!(!audit.to_string().contains("SECRETTOKEN"));
+    assert!(!audit.to_string().contains("app-secret"));
 }

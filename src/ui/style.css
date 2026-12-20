@@ -513,6 +513,12 @@ textarea {
   background: rgba(248, 113, 113, 0.1);
 }
 
+.badge-official {
+  color: #86efac;
+  border-color: rgba(37, 211, 102, 0.65);
+  background: rgba(37, 211, 102, 0.16);
+}
+
 .badge-demo {
   color: #93c5fd;
   border-color: rgba(96, 165, 250, 0.5);

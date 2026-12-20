@@ -3,6 +3,7 @@
 
 mod api;
 mod chatwoot;
+mod cloud;
 mod config;
 mod db;
 mod engine;
@@ -135,7 +136,15 @@ async fn serve() -> Result<(), String> {
         );
     }
     if state.cfg.engine == EngineKind::Mock {
-        eprintln!("wa-rust-api: MOCK engine mode (no real WhatsApp). Build with --features whatsapp and WA_ENGINE=whatsapp for real accounts.");
+        eprintln!("wa-rust-api: MOCK engine mode (no real WhatsApp). Build with --features whatsapp and WA_ENGINE=whatsapp for real accounts, or create cloud accounts for the official Cloud API.");
+    }
+    if state.cfg.engine == EngineKind::Cloud {
+        if let Err(e) = cloud::validate_graph_base(&state.cfg) {
+            eprintln!("wa-rust-api: WARNING cloud Graph base invalid: {e}");
+        }
+        if state.cfg.encryption_key.is_none() {
+            eprintln!("wa-rust-api: WARNING WA_ENCRYPTION_KEY not set; cloud credentials cannot be stored until it is set.");
+        }
     }
 
     let app = api::router(state.clone());
