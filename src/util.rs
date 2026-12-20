@@ -153,29 +153,6 @@ pub fn normalize_jid(input: &str) -> Option<String> {
     }
 }
 
-/// Bias-free 6-digit OTP code from the OS CSPRNG (rejection sampling:
-/// values at or above the largest multiple of 10^6 below 2^32 are redrawn,
-/// so every code 000000-999999 is equally likely).
-pub fn generate_otp_code() -> String {
-    const LIMIT: u32 = (u32::MAX / 1_000_000) * 1_000_000;
-    loop {
-        let mut buf = [0u8; 4];
-        rand::rng().fill_bytes(&mut buf);
-        let n = u32::from_le_bytes(buf);
-        if n < LIMIT {
-            return format!("{:06}", n % 1_000_000);
-        }
-    }
-}
-
-/// OTP purpose slug: login, register, reset, checkout, ...
-pub fn valid_otp_purpose(p: &str) -> bool {
-    !p.is_empty()
-        && p.len() <= 32
-        && p.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-}
-
 pub fn jid_phone(jid: &str) -> String {
     jid.split('@').next().unwrap_or(jid).to_string()
 }
@@ -281,21 +258,6 @@ mod tests {
         assert!(!verify_signed_payload("s3cret", &header, b"tampered", 300));
         let old = sign_payload("s3cret", now_unix() - 3600, body);
         assert!(!verify_signed_payload("s3cret", &old, body, 300));
-    }
-
-    #[test]
-    fn otp_code_shape_and_purpose() {
-        for _ in 0..200 {
-            let code = generate_otp_code();
-            assert_eq!(code.len(), 6);
-            assert!(code.chars().all(|c| c.is_ascii_digit()), "{code}");
-        }
-        assert!(valid_otp_purpose("login"));
-        assert!(valid_otp_purpose("password-reset_2"));
-        assert!(!valid_otp_purpose(""));
-        assert!(!valid_otp_purpose("Login"));
-        assert!(!valid_otp_purpose("../etc"));
-        assert!(!valid_otp_purpose(&"x".repeat(33)));
     }
 
     #[test]

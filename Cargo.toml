@@ -14,6 +14,8 @@ default = []
 mimalloc = ["dep:mimalloc"]
 
 [dependencies]
+# OTP core, published standalone as https://crates.io/crates/wa-otp
+wa-otp = { path = "crates/wa-otp", version = "0.1.0" }
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "io-util", "net"] }
 serde = { version = "1", features = ["derive"] }

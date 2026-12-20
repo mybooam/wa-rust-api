@@ -85,7 +85,7 @@ This project is explicit about what is and is not proven:
   put in webhooks (mock demo returns a labelled `demo_code`). Tested
   against a local mock Graph API; **not yet proven against real Meta** —
   the Authentication template must be created and approved in WhatsApp
-  Manager first. See [docs/OTP.md](docs/OTP.md).
+  Manager first. See [docs/OTP.md](docs/OTP.md). The OTP core is also published standalone as the [`wa-otp`](https://crates.io/crates/wa-otp) crate ([docs.rs](https://docs.rs/wa-otp), source in [`crates/wa-otp`](crates/wa-otp)) for embedding in your own Rust service.
 - **Embedded Signup foundation**: when `WA_META_APP_ID`,
   `WA_META_CONFIG_ID`, and `WA_META_APP_SECRET` are set, the dashboard can
   launch Meta's Embedded Signup (Facebook JS SDK), exchange the returned

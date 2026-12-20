@@ -1,5 +1,6 @@
 # Rust build output
 /target
+crates/*/target
 **/*.rs.bk
 
 # Local runtime data (WhatsApp sessions and state — treat as secrets)

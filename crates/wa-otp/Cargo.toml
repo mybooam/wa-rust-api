@@ -1,0 +1,32 @@
+[package]
+name = "wa-otp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Website OTP login codes over the official WhatsApp Business Platform (Cloud API) Authentication templates: CSPRNG codes, HMAC-hashed storage, expiry/attempt/cooldown guards. Not affiliated with Meta or WhatsApp."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mybooam/wa-rust-api"
+homepage = "https://github.com/mybooam/wa-rust-api/tree/main/crates/wa-otp"
+documentation = "https://docs.rs/wa-otp"
+readme = "README.md"
+keywords = ["whatsapp", "otp", "cloud-api", "authentication"]
+categories = ["authentication", "web-programming"]
+exclude = [".github/**"]
+
+[features]
+default = ["cloud-api"]
+# Pure Meta Authentication-template payload builders (serde_json only, no HTTP).
+cloud-api = ["dep:serde_json"]
+# Async sender to graph.facebook.com via reqwest (rustls).
+reqwest = ["cloud-api", "dep:reqwest"]
+
+[dependencies]
+hmac = "0.12"
+rand = "0.9"
+sha2 = "0.10"
+subtle = "2"
+serde_json = { version = "1", optional = true }
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls", "json"] }
+
+[package.metadata.docs.rs]
+all-features = true

@@ -63,8 +63,14 @@ fn code_hash(
     id: &str,
     code: &str,
 ) -> String {
-    let msg = format!("otp:v1:{account_id}:{phone}:{purpose}:{id}:{code}");
-    crate::util::hmac_sha256_hex(state.cfg.otp_pepper.as_bytes(), msg.as_bytes())
+    // wa-otp hash, bound to account+challenge+phone+purpose.
+    wa_otp::hash_code(
+        state.cfg.otp_pepper.as_bytes(),
+        &format!("{account_id}:{id}"),
+        phone,
+        purpose,
+        code,
+    )
 }
 
 fn normalize_phone(to: &str) -> Result<(String, String), OtpError> {
@@ -83,7 +89,7 @@ fn purpose_of(purpose: &Option<String>) -> Result<String, OtpError> {
         .filter(|p| !p.is_empty())
         .unwrap_or("login")
         .to_string();
-    if !crate::util::valid_otp_purpose(&purpose) {
+    if !wa_otp::valid_purpose(&purpose) {
         return Err(OtpError::bad(
             "purpose must be a slug [a-z0-9_-], max 32 chars (e.g. login, register, reset)",
         ));
@@ -112,11 +118,7 @@ fn valid_language(lang: &str) -> bool {
 /// templates; the template itself must exist and be approved in WhatsApp
 /// Manager (see docs/OTP.md).
 pub fn authentication_components(code: &str) -> serde_json::Value {
-    serde_json::json!([
-        {"type": "body", "parameters": [{"type": "text", "text": code}]},
-        {"type": "button", "sub_type": "url", "index": "0",
-         "parameters": [{"type": "text", "text": code}]}
-    ])
+    wa_otp::cloud_api::authentication_components(code)
 }
 
 pub async fn create_otp(
@@ -228,7 +230,7 @@ pub async fn create_otp(
         }
     }
 
-    let code = crate::util::generate_otp_code();
+    let code = wa_otp::generate_code(6);
     let id = format!("otp_{}", crate::util::random_hex(12));
     let challenge = OtpChallenge {
         id: id.clone(),
