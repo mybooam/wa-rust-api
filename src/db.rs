@@ -107,6 +107,25 @@ pub struct Consent {
     pub updated_at: i64,
 }
 
+/// Website OTP challenge. Only the HMAC hash of the code is stored —
+/// the plaintext code exists only in memory and in the WhatsApp message.
+/// Deliberately no Serialize derive: code_hash must never leave the DB layer.
+#[derive(Clone, Debug)]
+pub struct OtpChallenge {
+    pub id: String,
+    pub account_id: String,
+    pub phone: String, // E.164, e.g. +6281234567890
+    pub purpose: String,
+    pub code_hash: String,
+    pub expires_at: i64,
+    pub attempts: i64,
+    pub max_attempts: i64,
+    pub consumed_at: Option<i64>,
+    pub invalidated_at: Option<i64>,
+    pub label: Option<String>,
+    pub created_at: i64,
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS accounts(
   id TEXT PRIMARY KEY, name TEXT NOT NULL, phone TEXT,
@@ -165,6 +184,14 @@ CREATE TABLE IF NOT EXISTS consents(
   status TEXT NOT NULL, source TEXT NOT NULL, note TEXT,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
   PRIMARY KEY(account_id, chat_jid));
+CREATE TABLE IF NOT EXISTS otp_challenges(
+  id TEXT PRIMARY KEY, account_id TEXT NOT NULL, phone TEXT NOT NULL,
+  purpose TEXT NOT NULL, code_hash TEXT NOT NULL,
+  expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL, consumed_at INTEGER, invalidated_at INTEGER,
+  label TEXT, created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_otp_lookup
+  ON otp_challenges(account_id, phone, purpose, created_at DESC);
 ";
 
 impl Db {
@@ -285,6 +312,10 @@ impl Db {
         let _ = conn.execute("DELETE FROM chatwoot_map WHERE account_id=?1", params![id]);
         let _ = conn.execute("DELETE FROM cloud_config WHERE account_id=?1", params![id]);
         let _ = conn.execute("DELETE FROM consents WHERE account_id=?1", params![id]);
+        let _ = conn.execute(
+            "DELETE FROM otp_challenges WHERE account_id=?1",
+            params![id],
+        );
         conn.execute("DELETE FROM accounts WHERE id=?1", params![id])
             .map(|n| n > 0)
             .unwrap_or(false)
@@ -910,6 +941,145 @@ impl Db {
         };
         out
     }
+    // ---- OTP challenges (website login codes) ----
+    /// (count, oldest_created_at, last_created_at) for rate limiting.
+    pub fn otp_send_stats(
+        &self,
+        account_id: &str,
+        phone: &str,
+        purpose: &str,
+        since: i64,
+    ) -> (i64, Option<i64>, Option<i64>) {
+        self.conn()
+            .query_row(
+                "SELECT COUNT(*), MIN(created_at), MAX(created_at) FROM otp_challenges \
+                 WHERE account_id=?1 AND phone=?2 AND purpose=?3 AND created_at>=?4",
+                params![account_id, phone, purpose, since],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap_or((0, None, None))
+    }
+
+    /// Insert a challenge, invalidating every still-open challenge for the
+    /// same account+phone+purpose (only the newest code can ever verify).
+    pub fn create_otp_challenge(&self, c: &OtpChallenge) -> Result<(), String> {
+        let conn = self.conn();
+        let now = crate::util::now_unix();
+        conn.execute(
+            "UPDATE otp_challenges SET invalidated_at=?4 WHERE account_id=?1 AND phone=?2 \
+             AND purpose=?3 AND consumed_at IS NULL AND invalidated_at IS NULL",
+            params![c.account_id, c.phone, c.purpose, now],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO otp_challenges(id,account_id,phone,purpose,code_hash,expires_at,\
+             attempts,max_attempts,consumed_at,invalidated_at,label,created_at) \
+             VALUES(?1,?2,?3,?4,?5,?6,0,?7,NULL,NULL,?8,?9)",
+            params![
+                c.id,
+                c.account_id,
+                c.phone,
+                c.purpose,
+                c.code_hash,
+                c.expires_at,
+                c.max_attempts,
+                c.label,
+                c.created_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_otp_challenge(&self, id: &str) -> Option<OtpChallenge> {
+        self.conn()
+            .query_row(
+                "SELECT id,account_id,phone,purpose,code_hash,expires_at,attempts,\
+                 max_attempts,consumed_at,invalidated_at,label,created_at \
+                 FROM otp_challenges WHERE id=?1",
+                params![id],
+                row_otp_challenge,
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn latest_otp_challenge(
+        &self,
+        account_id: &str,
+        phone: &str,
+        purpose: &str,
+    ) -> Option<OtpChallenge> {
+        self.conn()
+            .query_row(
+                "SELECT id,account_id,phone,purpose,code_hash,expires_at,attempts,\
+                 max_attempts,consumed_at,invalidated_at,label,created_at \
+                 FROM otp_challenges WHERE account_id=?1 AND phone=?2 AND purpose=?3 \
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![account_id, phone, purpose],
+                row_otp_challenge,
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Atomically count a failed attempt; returns the new attempt count.
+    pub fn otp_record_failed_attempt(&self, id: &str) -> i64 {
+        let conn = self.conn();
+        let _ = conn.execute(
+            "UPDATE otp_challenges SET attempts=attempts+1 WHERE id=?1 \
+             AND consumed_at IS NULL AND invalidated_at IS NULL",
+            params![id],
+        );
+        conn.query_row(
+            "SELECT attempts FROM otp_challenges WHERE id=?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .unwrap_or(i64::MAX)
+    }
+
+    /// Atomically consume a challenge (single use). False when a concurrent
+    /// verify already consumed/invalidated it or it expired meanwhile.
+    pub fn otp_consume(&self, id: &str) -> bool {
+        let now = crate::util::now_unix();
+        self.conn()
+            .execute(
+                "UPDATE otp_challenges SET consumed_at=?2 WHERE id=?1 \
+                 AND consumed_at IS NULL AND invalidated_at IS NULL AND expires_at>?2 \
+                 AND attempts<max_attempts",
+                params![id, now],
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    pub fn otp_invalidate(&self, id: &str) {
+        let _ = self.conn().execute(
+            "UPDATE otp_challenges SET invalidated_at=?2 WHERE id=?1 \
+             AND consumed_at IS NULL AND invalidated_at IS NULL",
+            params![id, crate::util::now_unix()],
+        );
+    }
+}
+
+fn row_otp_challenge(r: &rusqlite::Row) -> rusqlite::Result<OtpChallenge> {
+    Ok(OtpChallenge {
+        id: r.get(0)?,
+        account_id: r.get(1)?,
+        phone: r.get(2)?,
+        purpose: r.get(3)?,
+        code_hash: r.get(4)?,
+        expires_at: r.get(5)?,
+        attempts: r.get(6)?,
+        max_attempts: r.get(7)?,
+        consumed_at: r.get(8)?,
+        invalidated_at: r.get(9)?,
+        label: r.get(10)?,
+        created_at: r.get(11)?,
+    })
 }
 
 fn row_cloud_config(r: &rusqlite::Row) -> rusqlite::Result<CloudConfigRow> {

@@ -5,8 +5,10 @@
 //! tools/call) is small, and a hand-rolled implementation keeps the binary
 //! lean and auditable. Protocol version negotiated: 2024-11-05.
 //!
-//! Safety: read-only by default. `send_message`, `start_call` and
-//! `end_call` refuse to run unless WA_MCP_ALLOW_SEND=true. Every tool call
+//! Safety: read-only by default. `send_message`, `send_otp`, `start_call`
+//! and `end_call` refuse to run unless WA_MCP_ALLOW_SEND=true. There is
+//! deliberately NO verify_otp tool: verification is a security decision
+//! for the calling website, not something an AI agent should perform. Every tool call
 //! is audit-logged. When WA_MCP_API_URL + WA_MCP_API_KEY are set, tools
 //! proxy to a running server (recommended: one process owns the official
 //! Cloud API accounts); otherwise they operate on the local SQLite store.
@@ -32,6 +34,10 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     ("list_webhooks", "List webhook subscriptions"),
     (
+        "send_otp",
+        "Send a website OTP login code to a WhatsApp number via the official Authentication template (account_id, to, purpose?). The code is never returned. Requires WA_MCP_ALLOW_SEND=true",
+    ),
+    (
         "send_template_message",
         "Send an approved WhatsApp template via the official cloud engine (account_id, to, name, language, components?). Requires WA_MCP_ALLOW_SEND=true",
     ),
@@ -53,6 +59,10 @@ fn tools_json() -> serde_json::Value {
             serde_json::json!({"call_id": {"type": "string"}}), &["call_id"])},
         {"name": TOOLS[5].0, "description": TOOLS[5].1, "inputSchema": schema(serde_json::json!({}), &[])},
         {"name": TOOLS[6].0, "description": TOOLS[6].1, "inputSchema": schema(
+            serde_json::json!({"account_id": {"type": "string"}, "to": {"type": "string"},
+                "purpose": {"type": "string"}}),
+            &["account_id", "to"])},
+        {"name": TOOLS[7].0, "description": TOOLS[7].1, "inputSchema": schema(
             serde_json::json!({"account_id": {"type": "string"}, "to": {"type": "string"},
                 "name": {"type": "string"}, "language": {"type": "string"},
                 "components": {"type": "array"}}),
@@ -171,7 +181,7 @@ async fn call_tool(
 ) -> Result<String, String> {
     let mutating = matches!(
         name,
-        "send_message" | "send_template_message" | "start_call" | "end_call"
+        "send_message" | "send_template_message" | "send_otp" | "start_call" | "end_call"
     );
     state.db.audit("mcp", &format!("tool.{name}"), None);
     if mutating && !state.cfg.mcp_allow_send {
@@ -252,6 +262,51 @@ async fn call_tool(
                 .send_template(&account_id, &to, &name, &language, components, "mcp")
                 .await?;
             Ok(serde_json::to_string_pretty(&msg).unwrap())
+        }
+        "send_otp" => {
+            let account_id = arg_str(args, "account_id")?;
+            let to_raw = arg_str(args, "to")?;
+            let purpose = args
+                .get("purpose")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            if let Some(r) = proxy(
+                state,
+                "POST",
+                &format!("/api/v1/accounts/{account_id}/otp"),
+                Some(serde_json::json!({"to": to_raw, "purpose": purpose})),
+            )
+            .await
+            {
+                // Never surface a demo_code through MCP either.
+                return r.map(|text| {
+                    let mut v: serde_json::Value =
+                        serde_json::from_str(&text).unwrap_or(serde_json::json!({"raw": text}));
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.remove("demo_code");
+                    }
+                    v.to_string()
+                });
+            }
+            let mut out = crate::otp::create_otp(
+                state,
+                "mcp",
+                &account_id,
+                crate::otp::CreateOtp {
+                    to: to_raw,
+                    purpose,
+                    template_name: None,
+                    language: None,
+                    ttl_seconds: None,
+                    label: Some("mcp".into()),
+                },
+            )
+            .await
+            .map_err(|e| e.message)?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.remove("demo_code");
+            }
+            Ok(serde_json::to_string_pretty(&out).unwrap())
         }
         "start_call" => {
             let account_id = arg_str(args, "account_id")?;

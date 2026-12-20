@@ -65,6 +65,16 @@ pub fn spec() -> serde_json::Value {
             "/embedded-signup/complete",
             "Complete Embedded Signup {account_id,code,waba_id,phone_number_id,pin?} (admin)",
         ),
+        (
+            "post",
+            "/accounts/{id}/otp",
+            "Send website OTP login code via Authentication template {to,purpose?,template_name?,language?,ttl_seconds?,label?} (write). Response never contains the code (mock demo: demo_code). 429 otp_cooldown/otp_rate_limited, 409 opted_out",
+        ),
+        (
+            "post",
+            "/accounts/{id}/otp/verify",
+            "Verify OTP code {challenge_id|to,purpose?,code} (write). 200 {verified:true}; 401 otp_invalid, 410 otp_expired, 429 otp_locked",
+        ),
         ("get", "/accounts/{id}/chats", "List chats (incl. 24h window state)"),
         (
             "get",
@@ -124,7 +134,8 @@ pub fn spec() -> serde_json::Value {
                 "401": {"description": "Unauthorized"},
                 "403": {"description": "Insufficient scope"},
                 "404": {"description": "Not found"},
-                "409": {"description": "Conflict / window_closed / opt_in_required"},
+                "409": {"description": "Conflict / window_closed / opt_in_required / opted_out"},
+                "410": {"description": "Gone / otp_expired"},
                 "422": {"description": "Engine error (incl. mapped Meta Graph errors)"},
                 "429": {"description": "Rate limited"}
             }
@@ -165,6 +176,10 @@ pub fn spec() -> serde_json::Value {
                     "status": {"enum": ["opted_in", "opted_out"]},
                     "source": {"type": "string"}, "note": {"type": ["string", "null"]},
                     "created_at": {"type": "integer"}, "updated_at": {"type": "integer"}}},
+                "OtpChallenge": {"type": "object", "properties": {
+                    "challenge_id": {"type": "string"}, "purpose": {"type": "string"},
+                    "channel": {"enum": ["whatsapp"]},
+                    "expires_at": {"type": "integer"}, "ttl_seconds": {"type": "integer"}}},
                 "Call": {"type": "object", "properties": {
                     "id": {"type": "string"}, "account_id": {"type": "string"},
                     "peer_jid": {"type": "string"}, "direction": {"type": "string"},

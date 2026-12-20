@@ -121,3 +121,5 @@ access token like a password: use a system-user token scoped to one WABA,
 rotate it if leaked, and remember every template/conversation is billed by
 Meta — the `Idempotency-Key` header and no-retry-on-4xx policy exist to
 avoid double-paid sends.
+
+- **Website OTP codes** are CSPRNG-generated and stored only as peppered HMAC-SHA256 hashes (`WA_OTP_PEPPER`), single-use, TTL- and attempt-bounded, with per-phone+purpose cooldown/hourly caps. Plaintext codes never appear in API responses (cloud), audit log, webhooks, or message history. Set `WA_OTP_PEPPER` in production and call OTP endpoints from your website backend only. See docs/OTP.md.

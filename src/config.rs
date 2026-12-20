@@ -47,10 +47,29 @@ pub struct Config {
     pub meta_app_id: Option<String>,
     pub meta_config_id: Option<String>,
     pub meta_app_secret: Option<String>,
+    /// Website OTP (WhatsApp Authentication template). `otp_pepper` is the
+    /// resolved HMAC key material for code hashes: WA_OTP_PEPPER when set,
+    /// else derived from WA_ENCRYPTION_KEY, else an ephemeral per-process
+    /// value (outstanding codes then die on restart; set WA_OTP_PEPPER in
+    /// production). The pepper itself is never logged or returned.
+    pub otp_pepper: String,
+    pub otp_template_name: Option<String>,
+    pub otp_template_language: String,
+    pub otp_cooldown_seconds: i64,
+    pub otp_max_per_hour: i64,
+    pub otp_ttl_seconds: i64,
+    pub otp_max_attempts: i64,
 }
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn env_i64(name: &str, default: i64, min: i64, max: i64) -> i64 {
+    env(name)
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(default)
+        .clamp(min, max)
 }
 
 fn env_bool(name: &str, default: bool) -> bool {
@@ -123,6 +142,19 @@ impl Config {
             meta_app_id: env("WA_META_APP_ID"),
             meta_config_id: env("WA_META_CONFIG_ID"),
             meta_app_secret: env("WA_META_APP_SECRET"),
+            otp_pepper: match env("WA_OTP_PEPPER") {
+                Some(v) => v,
+                None => match encryption_key {
+                    Some(key) => crate::util::hmac_sha256_hex(&key, b"wa-rust-api/otp-pepper/v1"),
+                    None => crate::util::random_hex(32),
+                },
+            },
+            otp_template_name: env("WA_OTP_TEMPLATE_NAME"),
+            otp_template_language: env("WA_OTP_TEMPLATE_LANGUAGE").unwrap_or_else(|| "id".into()),
+            otp_cooldown_seconds: env_i64("WA_OTP_COOLDOWN_SECONDS", 60, 0, 3600),
+            otp_max_per_hour: env_i64("WA_OTP_MAX_PER_HOUR", 5, 1, 100),
+            otp_ttl_seconds: env_i64("WA_OTP_TTL_SECONDS", 300, 30, 1800),
+            otp_max_attempts: env_i64("WA_OTP_MAX_ATTEMPTS", 5, 1, 10),
         }
     }
 

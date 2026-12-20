@@ -269,10 +269,10 @@ async fn webhook_delivery_is_signed() {
             },
         ),
     );
-    let port = free_port();
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
+    let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -392,10 +392,10 @@ async fn chatwoot_bridge_both_directions() {
             "/api/v1/accounts/{a}/conversations/{c}/messages",
             axum::routing::post(mk(calls.clone())),
         );
-    let cw_port = free_port();
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", cw_port))
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
+    let cw_port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -537,6 +537,11 @@ fn mcp_stdio_tools_list_and_guard() {
     assert!(text.contains("list_accounts"), "{text}");
     assert!(text.contains("send_message"), "{text}");
     assert!(text.contains("send_template_message"), "{text}");
+    assert!(text.contains("send_otp"), "{text}");
+    assert!(
+        !text.contains("verify_otp"),
+        "no verify tool by design: {text}"
+    );
     // Mutating tool refused without WA_MCP_ALLOW_SEND=true.
     assert!(text.contains("WA_MCP_ALLOW_SEND"), "{text}");
     assert!(text.contains("\"isError\":true"), "{text}");
@@ -662,10 +667,10 @@ async fn cloud_engine_official_flow() {
                 },
             ),
         );
-    let graph_port = free_port();
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", graph_port))
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
+    let graph_port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -1187,4 +1192,406 @@ async fn cloud_engine_official_flow() {
     let (_, audit) = api(&server, "GET", "/api/v1/audit?limit=100", None).await;
     assert!(!audit.to_string().contains("SECRETTOKEN"));
     assert!(!audit.to_string().contains("app-secret"));
+}
+
+fn wrong_code(code: &str) -> String {
+    let mut chars: Vec<char> = code.chars().collect();
+    chars[0] = if chars[0] == '0' { '1' } else { '0' };
+    chars.into_iter().collect()
+}
+
+#[tokio::test]
+async fn otp_mock_website_flow() {
+    let server = start_server(&[
+        ("WA_OTP_COOLDOWN_SECONDS", "0"),
+        ("WA_OTP_PEPPER", "test-pepper"),
+    ])
+    .await;
+    connected_account(&server, "sales").await;
+
+    // Cloud account without an Authentication template configured: clear 422.
+    let (status, _) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts",
+        Some(serde_json::json!({"id": "official", "name": "Official", "engine": "cloud"})),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let (status, err) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/official/otp",
+        Some(serde_json::json!({"to": "+6281234567890", "purpose": "login"})),
+    )
+    .await;
+    assert_eq!(status, 422, "{err}");
+    assert_eq!(err["error"]["code"], "otp_template_not_configured");
+
+    // Create -> demo_code (mock only) -> wrong 401 -> correct 200 -> reuse 401.
+    let (status, created) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/sales/otp",
+        Some(serde_json::json!({"to": "+62 812-3456-7890", "purpose": "login"})),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    let challenge_id = created["challenge_id"].as_str().unwrap().to_string();
+    let code = created["demo_code"].as_str().unwrap().to_string();
+    assert_eq!(code.len(), 6);
+    assert!(code.chars().all(|c| c.is_ascii_digit()));
+    assert_eq!(created["ttl_seconds"], 300);
+    let (status, err) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/sales/otp/verify",
+        Some(serde_json::json!({"challenge_id": challenge_id, "code": wrong_code(&code)})),
+    )
+    .await;
+    assert_eq!(status, 401);
+    assert_eq!(err["error"]["code"], "otp_invalid");
+    let (status, verified) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/sales/otp/verify",
+        Some(serde_json::json!({"challenge_id": challenge_id, "code": code})),
+    )
+    .await;
+    assert_eq!(status, 200, "{verified}");
+    assert_eq!(verified["verified"], true);
+    assert_eq!(verified["phone"], "+6281234567890");
+    let (status, _) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/sales/otp/verify",
+        Some(serde_json::json!({"challenge_id": challenge_id, "code": code})),
+    )
+    .await;
+    assert_eq!(status, 401, "single use");
+
+    // A new challenge invalidates the older open one for phone+purpose.
+    let (_, first) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/sales/otp",
+        Some(serde_json::json!({"to": "+6281234567890", "purpose": "login"})),
+    )
+    .await;
+    let (_, second) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/sales/otp",
+        Some(serde_json::json!({"to": "+6281234567890", "purpose": "login"})),
+    )
+    .await;
+    let (status, _) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/sales/otp/verify",
+        Some(serde_json::json!({
+            "challenge_id": first["challenge_id"], "code": first["demo_code"]
+        })),
+    )
+    .await;
+    assert_eq!(status, 401, "superseded challenge must not verify");
+    // Verify by phone+purpose resolves the newest challenge.
+    let (status, verified) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/sales/otp/verify",
+        Some(serde_json::json!({
+            "to": "+6281234567890", "purpose": "login", "code": second["demo_code"]
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{verified}");
+
+    // Attempt budget: 4x 401, 5th locks with 429, correct code then refused.
+    let (_, created) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/sales/otp",
+        Some(serde_json::json!({"to": "+6281234567890", "purpose": "reset"})),
+    )
+    .await;
+    let reset_code = created["demo_code"].as_str().unwrap().to_string();
+    for attempt in 1..=5 {
+        let (status, err) = api(
+            &server,
+            "POST",
+            "/api/v1/accounts/sales/otp/verify",
+            Some(serde_json::json!({
+                "challenge_id": created["challenge_id"], "code": wrong_code(&reset_code)
+            })),
+        )
+        .await;
+        if attempt < 5 {
+            assert_eq!(status, 401, "attempt {attempt}: {err}");
+        } else {
+            assert_eq!(status, 429, "attempt {attempt}: {err}");
+            assert_eq!(err["error"]["code"], "otp_locked");
+        }
+    }
+    let (status, _) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/sales/otp/verify",
+        Some(serde_json::json!({
+            "challenge_id": created["challenge_id"], "code": reset_code
+        })),
+    )
+    .await;
+    assert_eq!(status, 429, "locked challenge refuses even the right code");
+
+    // Expiry: force expires_at into the past, verify -> 410 otp_expired.
+    let (_, created) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/sales/otp",
+        Some(serde_json::json!({"to": "+6281234567890", "purpose": "register"})),
+    )
+    .await;
+    {
+        let db = rusqlite::Connection::open(server.data_dir.join("wa-rust-api.db")).unwrap();
+        db.execute(
+            "UPDATE otp_challenges SET expires_at=0 WHERE id=?1",
+            rusqlite::params![created["challenge_id"].as_str().unwrap()],
+        )
+        .unwrap();
+        // Stored value is a hash, never the plaintext code.
+        let stored: String = db
+            .query_row(
+                "SELECT code_hash FROM otp_challenges WHERE id=?1",
+                rusqlite::params![created["challenge_id"].as_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored.len(), 64);
+        assert_ne!(stored, created["demo_code"].as_str().unwrap());
+    }
+    let (status, err) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/sales/otp/verify",
+        Some(serde_json::json!({
+            "challenge_id": created["challenge_id"], "code": created["demo_code"]
+        })),
+    )
+    .await;
+    assert_eq!(status, 410, "{err}");
+    assert_eq!(err["error"]["code"], "otp_expired");
+
+    // Opted-out contact: refused even though OTP is user-requested.
+    let (status, _) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/sales/consents",
+        Some(serde_json::json!({
+            "to": "+6289999999999", "status": "opted_out", "source": "inbound_keyword"
+        })),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let (status, err) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/sales/otp",
+        Some(serde_json::json!({"to": "+6289999999999", "purpose": "login"})),
+    )
+    .await;
+    assert_eq!(status, 409, "{err}");
+    assert_eq!(err["error"]["code"], "opted_out");
+
+    // Invalid purpose rejected.
+    let (status, _) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/sales/otp",
+        Some(serde_json::json!({"to": "+6281234567890", "purpose": "Login!"})),
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // Audit log carries challenge ids, never codes.
+    let (_, audit) = api(&server, "GET", "/api/v1/audit?limit=100", None).await;
+    for entry in audit.as_array().unwrap() {
+        let detail = entry["detail"].as_str().unwrap_or("");
+        assert!(!detail.contains(&code), "audit leaked code: {entry}");
+    }
+    assert!(audit.to_string().contains("otp.sent"));
+    assert!(audit.to_string().contains("otp.verified"));
+}
+
+#[tokio::test]
+async fn otp_cloud_authentication_template_and_cooldown() {
+    let graph_calls: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let gc = graph_calls.clone();
+    let app = axum::Router::new().route(
+        "/v27.0/{phone_number_id}/messages",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let gc = gc.clone();
+            async move {
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                gc.lock().unwrap().push(json);
+                axum::Json(serde_json::json!({
+                    "messaging_product": "whatsapp",
+                    "messages": [{"id": "wamid.otp1"}]
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let graph_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let server = start_server(&[
+        (
+            "WA_ENCRYPTION_KEY",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ),
+        (
+            "WA_CLOUD_GRAPH_BASE",
+            &format!("http://127.0.0.1:{graph_port}"),
+        ),
+        ("WA_CLOUD_ALLOW_CUSTOM_BASE", "true"),
+        ("WA_OTP_TEMPLATE_NAME", "otp_login"),
+        ("WA_OTP_TEMPLATE_LANGUAGE", "id"),
+        ("WA_OTP_PEPPER", "test-pepper"),
+    ])
+    .await;
+    let (status, _) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts",
+        Some(serde_json::json!({"id": "official", "name": "Official", "engine": "cloud"})),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let (status, _) = api(
+        &server,
+        "PUT",
+        "/api/v1/accounts/official/cloud",
+        Some(serde_json::json!({
+            "phone_number_id": "111222333", "waba_id": "444555666",
+            "access_token": "SECRETTOKEN1234", "app_secret": "app-secret-xyz",
+            "verify_token": "verify-me-123"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // No consent record at all: user-requested OTP is not blocked by the
+    // marketing opt-in guard. Response contains no code.
+    let (status, created) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/official/otp",
+        Some(serde_json::json!({"to": "+6281234567890", "purpose": "login"})),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    assert!(created.get("demo_code").is_none(), "{created}");
+    assert!(created.get("code").is_none(), "{created}");
+
+    // Exact Authentication template payload reached Graph.
+    let code = {
+        let calls = graph_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let payload = &calls[0];
+        assert_eq!(payload["type"], "template");
+        assert_eq!(payload["to"], "+6281234567890");
+        assert_eq!(payload["template"]["name"], "otp_login");
+        assert_eq!(payload["template"]["language"]["code"], "id");
+        let components = payload["template"]["components"].as_array().unwrap();
+        assert_eq!(components.len(), 2);
+        assert_eq!(components[0]["type"], "body");
+        let body_code = components[0]["parameters"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(body_code.len(), 6);
+        assert_eq!(components[1]["type"], "button");
+        assert_eq!(components[1]["sub_type"], "url");
+        assert_eq!(components[1]["index"], "0");
+        assert_eq!(components[1]["parameters"][0]["text"], body_code);
+        body_code
+    };
+    assert!(!created.to_string().contains(&code));
+
+    // Immediate resend: 429 otp_cooldown, Graph not called again.
+    let (status, err) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/official/otp",
+        Some(serde_json::json!({"to": "+6281234567890", "purpose": "login"})),
+    )
+    .await;
+    assert_eq!(status, 429, "{err}");
+    assert_eq!(err["error"]["code"], "otp_cooldown");
+    assert!(err["error"]["retry_after"].as_i64().unwrap() > 0);
+    assert_eq!(graph_calls.lock().unwrap().len(), 1);
+
+    // Verify with the code Meta received; single use.
+    let (status, verified) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/official/otp/verify",
+        Some(serde_json::json!({"challenge_id": created["challenge_id"], "code": code})),
+    )
+    .await;
+    assert_eq!(status, 200, "{verified}");
+    assert_eq!(verified["verified"], true);
+    let (status, _) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/official/otp/verify",
+        Some(serde_json::json!({"challenge_id": created["challenge_id"], "code": code})),
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    // Opted-out contact refused before Graph.
+    let (status, _) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/official/consents",
+        Some(serde_json::json!({
+            "to": "+6289999999999", "status": "opted_out", "source": "inbound_keyword"
+        })),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let (status, err) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/official/otp",
+        Some(serde_json::json!({"to": "+6289999999999", "purpose": "login"})),
+    )
+    .await;
+    assert_eq!(status, 409, "{err}");
+    assert_eq!(err["error"]["code"], "opted_out");
+    assert_eq!(graph_calls.lock().unwrap().len(), 1);
+
+    // Code appears nowhere in audit details or stored message bodies.
+    let (_, audit) = api(&server, "GET", "/api/v1/audit?limit=100", None).await;
+    for entry in audit.as_array().unwrap() {
+        assert!(
+            !entry["detail"].as_str().unwrap_or("").contains(&code),
+            "audit leaked code: {entry}"
+        );
+    }
+    let (_, messages) = api(
+        &server,
+        "GET",
+        "/api/v1/accounts/official/chats/6281234567890%40s.whatsapp.net/messages",
+        None,
+    )
+    .await;
+    assert!(!messages.to_string().contains(&code), "{messages}");
+    assert!(messages.to_string().contains("authentication"));
 }

@@ -35,7 +35,7 @@ Your customers on WhatsApp
 [Quick start](#quick-start-demo-mode-no-whatsapp-account-needed) ·
 [Docker](#quick-start-docker) · [Configuration](#configuration) ·
 [API reference](#api-reference) · [Dashboard](#dashboard) ·
-[MCP](#mcp-server) · [Compliance](docs/COMPLIANCE.md) ·
+[MCP](#mcp-server) · [Compliance](docs/COMPLIANCE.md) · [Website OTP](docs/OTP.md) ·
 [Going official](docs/OFFICIAL-META.md) · [Security](SECURITY.md) ·
 [Roadmap](#roadmap) · [Ringkasan Bahasa Indonesia](#ringkasan-bahasa-indonesia)
 
@@ -77,6 +77,15 @@ This project is explicit about what is and is not proven:
   test number first (see docs/OFFICIAL-META.md). Official voice media
   (Calling API WebRTC/SIP) is **not** implemented; inbound call webhooks
   drive the call state machine only.
+- **Website OTP**: send a 6-digit login code to a user's WhatsApp via
+  an approved Meta **Authentication** template and verify it
+  (`POST /accounts/{id}/otp` + `/otp/verify`). Codes are CSPRNG-generated
+  and stored only as peppered HMAC hashes, single-use, with cooldown /
+  hourly caps and attempt limits; the code is never returned, logged, or
+  put in webhooks (mock demo returns a labelled `demo_code`). Tested
+  against a local mock Graph API; **not yet proven against real Meta** —
+  the Authentication template must be created and approved in WhatsApp
+  Manager first. See [docs/OTP.md](docs/OTP.md).
 - **Embedded Signup foundation**: when `WA_META_APP_ID`,
   `WA_META_CONFIG_ID`, and `WA_META_APP_SECRET` are set, the dashboard can
   launch Meta's Embedded Signup (Facebook JS SDK), exchange the returned
@@ -112,6 +121,11 @@ This project is explicit about what is and is not proven:
   with its own credentials, chats, consent records, and calls. Legacy
   accounts created with a removed engine are rejected with a clear error,
   never run silently.
+- **Website OTP login codes**: Authentication-template send + verify
+  API for website login/register/reset flows, hash-only storage,
+  anti-abuse rate limits, `otp.sent`/`otp.verified`/`otp.failed`
+  webhooks, dashboard test card, MCP `send_otp` (no verify via MCP).
+  See [docs/OTP.md](docs/OTP.md).
 - **Consent compliance**: per-contact opt-in/opt-out records (source,
   timestamp, evidence note), implicit opt-in from user-initiated inbound
   messages, automatic opt-out on STOP/BERHENTI, and a local
@@ -227,6 +241,13 @@ variables in your process manager. Never commit a real `.env`.
 | `WA_DATA_DIR` | `./data` | Directory for the SQLite database (encrypted credentials, history, consents). Back it up like a secret. |
 | `WA_ENGINE` | `cloud` | Default engine for new accounts: `cloud` (official Cloud API) or `mock` (demo/CI, never talks to WhatsApp). Per-account `engine` at creation overrides it. |
 | `WA_REQUIRE_OPT_IN` | `true` | Require recorded opt-in before business-initiated template sends (`409 opt_in_required`). Keep `true` in production. |
+| `WA_OTP_TEMPLATE_NAME` | — | Approved Meta **Authentication** template name for website OTP sends (required for cloud OTP). See [docs/OTP.md](docs/OTP.md). |
+| `WA_OTP_TEMPLATE_LANGUAGE` | `id` | Default OTP template language code. |
+| `WA_OTP_PEPPER` | — | Secret keying the HMAC hash of stored OTP codes. Set a long random value in production; derived from `WA_ENCRYPTION_KEY` when unset. |
+| `WA_OTP_COOLDOWN_SECONDS` | `60` | Minimum seconds between OTP sends per phone+purpose (`429 otp_cooldown`). |
+| `WA_OTP_MAX_PER_HOUR` | `5` | Max OTP codes per phone+purpose per hour (`429 otp_rate_limited`). |
+| `WA_OTP_TTL_SECONDS` | `300` | Default OTP code lifetime. |
+| `WA_OTP_MAX_ATTEMPTS` | `5` | Wrong-code attempts before a challenge locks (`429 otp_locked`). |
 | `WA_META_APP_ID` / `WA_META_CONFIG_ID` / `WA_META_APP_SECRET` | — | Embedded Signup: Meta app ID, signup configuration ID, and app secret. UI loads the Facebook JS SDK only when all three are set. |
 | `WA_CLOUD_GRAPH_VERSION` | `v27.0` | Meta Graph API version for the cloud engine. |
 | `WA_CLOUD_GRAPH_BASE` | `https://graph.facebook.com` | Graph base URL. Non-Meta bases are rejected unless the next flag is set. |
@@ -324,6 +345,8 @@ Account object:
 | --- | --- | --- |
 | POST | `/api/v1/accounts/{id}/messages` | Send text `{"to", "text"}` or media `{"to", "media_url", "kind": "image\|video\|audio\|document", "caption"?}`. Optional `Idempotency-Key` header. On cloud accounts outside the 24h window: `409 window_closed`. |
 | POST | `/api/v1/accounts/{id}/messages/template` | Official cloud: send approved template `{"to", "name", "language", "components"?}` (allowed outside the 24h window; requires recorded opt-in, else `409 opt_in_required`). |
+| POST | `/api/v1/accounts/{id}/otp` | Send website OTP login code `{"to", "purpose"?, "template_name"?, "language"?, "ttl_seconds"?, "label"?}` via Authentication template. Returns `{challenge_id, expires_at, ttl_seconds}` — never the code (mock demo: labelled `demo_code`). |
+| POST | `/api/v1/accounts/{id}/otp/verify` | Verify code `{"challenge_id"\|"to", "purpose"?, "code"}` → `{verified: true}` once; `401 otp_invalid`, `410 otp_expired`, `429 otp_locked`. |
 | GET | `/api/v1/accounts/{id}/chats` | List chats incl. `last_inbound_at`, `window_open`, `window_expires_at`. |
 | GET | `/api/v1/accounts/{id}/chats/{jid}/messages` | Message history for one chat (`{jid}` URL-encoded). |
 | POST | `/api/v1/accounts/{id}/presence` | `{"to", "state": "composing\|paused\|available\|unavailable"}`. |
@@ -380,6 +403,7 @@ and state, suitable for ringing a phone, logging, and webhook automation.
 
 Event types: `message.received`, `message.sent`, `message.status`
 (official delivery statuses), `contact.opt_in`, `contact.opt_out`,
+`otp.sent`, `otp.verified`, `otp.failed` (never contain the code),
 `account.status`, `call.ringing`,
 `call.connected`, `call.ended`, `call.rejected`, and `*` (all events).
 
@@ -449,7 +473,7 @@ the Chatwoot base URL only.
 
 Open `/ui` and sign in with the admin password. Sections: **Dashboard**
 (status cards and recent live events), **Accounts** (official/demo
-accounts, Cloud API config, consent records, Embedded Signup, demo tools
+accounts, Cloud API config, consent records, website OTP test card, Embedded Signup, demo tools
 for mock accounts), **Chats**
 (conversation list, thread view, send text/media, typing presence, mark
 read), **Calls** (start/end/reject/accept signaling), **Webhooks** (create,
@@ -468,6 +492,7 @@ wa-rust-api HTTP instance (`WA_MCP_API_URL` + `WA_MCP_API_KEY`). Tools:
 | `list_chats` | List chats for an account. |
 | `send_message` | Send a text message. **Requires `WA_MCP_ALLOW_SEND=true`.** |
 | `send_template_message` | Send an approved template via a cloud account. **Requires `WA_MCP_ALLOW_SEND=true`.** |
+| `send_otp` | Send a website OTP login code (code never returned). **Requires `WA_MCP_ALLOW_SEND=true`.** No verify tool by design. |
 | `start_call` | Start call signaling. **Requires `WA_MCP_ALLOW_SEND=true`.** |
 | `end_call` | End a call. **Requires `WA_MCP_ALLOW_SEND=true`.** |
 | `list_webhooks` | List configured webhooks. |
@@ -527,6 +552,7 @@ beyond the binary).
 - [x] Embedded dashboard, multi-account, signed webhooks, API keys
 - [x] Chatwoot bridge, MCP server, call signaling state machine
 - [x] Embedded Signup foundation (mock-tested)
+- [x] Website OTP login codes (Authentication template, hash-only, rate-limited; mock-tested)
 - [ ] Proven end-to-end against a real Meta test number
 - [ ] Proven against a real Chatwoot instance
 - [ ] Calling API voice media (WebRTC/SIP) with user call permission
@@ -561,6 +587,13 @@ webhook bertanda tangan HMAC-SHA256, API key berscope
 tool AI. **Tidak berafiliasi dengan Meta atau WhatsApp.** Tidak ada engine
 linked-device/QR — jalur itu tidak didukung karena melanggar ketentuan
 WhatsApp. Engine `mock` hanya demo/CI dan tidak pernah bicara ke WhatsApp.
+
+**OTP website:** kode login 6 digit ke WhatsApp pengguna lewat template
+Authentication resmi Meta (`POST /accounts/{id}/otp` + `/otp/verify`),
+tersimpan hanya sebagai hash HMAC ber-pepper, sekali pakai, ada cooldown
+dan batas per jam; kode tidak pernah dikembalikan/dilog (mock demo
+menampilkan `demo_code` berlabel). Template Authentication harus dibuat
+dan disetujui Meta dulu. Detail: [docs/OTP.md](docs/OTP.md).
 
 **Kepatuhan:** template bisnis di luar jendela 24 jam wajib template
 disetujui Meta dan kontak dengan opt-in tercatat (tanpa opt-in ditolak

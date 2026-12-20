@@ -11,6 +11,7 @@ mod engine;
 mod http_client;
 mod mcp;
 mod openapi;
+mod otp;
 mod state;
 mod util;
 

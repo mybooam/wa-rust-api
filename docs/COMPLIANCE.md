@@ -133,3 +133,5 @@ history has not been rewritten, and those old commits must not be used.
   Review + Embedded Signup; WABA & pembayaran milik klien, tanpa credit
   line). Bisnis sendiri tidak perlu partner.
 - Branding: jangan memakai logo/nama WhatsApp/Meta seolah berafiliasi.
+
+- **Authentication (OTP) templates** are for user-requested verification codes only: send a code only when the user just asked for it, to the number they entered, using an approved Authentication-category template. Never use OTP templates for marketing. Explicit opt-out is honored even for OTP. See docs/OTP.md.

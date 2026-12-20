@@ -361,7 +361,7 @@ function renderDashboardAccounts() {
 /* ---------------- accounts ---------------- */
 
 function populateAccountSelects() {
-  const selects = [$("chat-account"), $("call-account"), $("chatwoot-account"), $("cloud-account"), $("consent-account"), $("embedded-account")];
+  const selects = [$("chat-account"), $("call-account"), $("chatwoot-account"), $("cloud-account"), $("consent-account"), $("embedded-account"), $("otp-account")];
   for (const select of selects) {
     const previous = select.value;
     select.replaceChildren(...state.accounts.map((account) => {
@@ -551,6 +551,53 @@ async function loadConsents() {
       c.status === "opted_in" ? "official" : "demo"));
     return row;
   }));
+}
+
+/* Website OTP */
+
+async function sendOtp(event) {
+  event.preventDefault();
+  const accountId = $("otp-account").value;
+  if (!accountId) { toast("No account", "Create an account first.", "error"); return; }
+  const body = {
+    to: $("otp-to").value.trim(),
+    purpose: $("otp-purpose").value.trim() || undefined,
+  };
+  await withBusy($("otp-send-form"), async () => {
+    try {
+      const out = await api("/api/v1/accounts/" + encodeURIComponent(accountId) + "/otp",
+        { method: "POST", body });
+      $("otp-challenge").value = out.challenge_id || "";
+      $("otp-send-status").textContent =
+        "Challenge " + out.challenge_id + " · expires " + formatTime(out.expires_at) +
+        (out.demo_code ? " · DEMO code (mock only): " + out.demo_code : " · code sent to WhatsApp");
+      toast("OTP sent", body.to, "success");
+    } catch (error) { toastError(error); }
+  });
+}
+
+async function verifyOtp(event) {
+  event.preventDefault();
+  const accountId = $("otp-account").value;
+  if (!accountId) { toast("No account", "Create an account first.", "error"); return; }
+  const body = {
+    challenge_id: $("otp-challenge").value.trim() || undefined,
+    to: $("otp-to").value.trim() || undefined,
+    purpose: $("otp-purpose").value.trim() || undefined,
+    code: $("otp-code").value.trim(),
+  };
+  await withBusy($("otp-verify-form"), async () => {
+    try {
+      const out = await api("/api/v1/accounts/" + encodeURIComponent(accountId) + "/otp/verify",
+        { method: "POST", body });
+      $("otp-verify-status").textContent =
+        out.verified ? "Verified ✓ (" + out.purpose + ", " + out.phone + ")" : "Not verified";
+      toast("OTP verified", out.phone || "", "success");
+    } catch (error) {
+      $("otp-verify-status").textContent = "Verification failed.";
+      toastError(error);
+    }
+  });
 }
 
 /* Embedded Signup: the Facebook JS SDK is loaded only when the server
@@ -1368,6 +1415,8 @@ function init() {
   $("consent-form").addEventListener("submit", recordConsent);
   $("consent-load").addEventListener("click", () => loadConsents().catch(toastError));
   $("embedded-form").addEventListener("submit", launchEmbeddedSignup);
+  $("otp-send-form").addEventListener("submit", sendOtp);
+  $("otp-verify-form").addEventListener("submit", verifyOtp);
 
   $("chat-account").addEventListener("change", () => {
     state.selectedChatJid = null;

@@ -77,6 +77,7 @@ pub struct ApiError {
     code: &'static str,
     message: String,
     req_id: String,
+    retry_after: Option<i64>,
 }
 
 impl ApiError {
@@ -86,6 +87,7 @@ impl ApiError {
             code,
             message: message.to_string(),
             req_id: req_id.to_string(),
+            retry_after: None,
         }
     }
     fn bad(msg: &str, req_id: &str) -> Self {
@@ -125,13 +127,19 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(serde_json::json!({
-                "error": {"code": self.code, "message": self.message, "request_id": self.req_id}
-            })),
-        )
-            .into_response()
+        let mut body = serde_json::json!({
+            "error": {"code": self.code, "message": self.message, "request_id": self.req_id}
+        });
+        if let Some(retry) = self.retry_after {
+            body["error"]["retry_after"] = serde_json::json!(retry);
+        }
+        let mut resp = (self.status, Json(body)).into_response();
+        if let Some(retry) = self.retry_after {
+            if let Ok(v) = HeaderValue::from_str(&retry.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+        }
+        resp
     }
 }
 
@@ -360,6 +368,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/accounts/{id}/mock/incoming", post(mock_incoming))
         .route("/accounts/{id}/messages", post(send_message))
         .route("/accounts/{id}/messages/template", post(send_template))
+        .route("/accounts/{id}/otp", post(create_otp))
+        .route("/accounts/{id}/otp/verify", post(verify_otp))
         .route(
             "/accounts/{id}/cloud",
             get(get_cloud_config)
@@ -1139,6 +1149,86 @@ async fn send_template(
         .into_response())
 }
 
+// ---------- website OTP (WhatsApp Authentication template) ----------
+
+#[derive(Deserialize)]
+struct CreateOtpBody {
+    to: String,
+    purpose: Option<String>,
+    template_name: Option<String>,
+    language: Option<String>,
+    ttl_seconds: Option<i64>,
+    label: Option<String>,
+}
+
+fn otp_error(e: crate::otp::OtpError, req_id: &str) -> ApiError {
+    let mut err = ApiError::new(
+        StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST),
+        e.code,
+        &e.message,
+        req_id,
+    );
+    err.retry_after = e.retry_after;
+    err
+}
+
+async fn create_otp(
+    State(state): State<Arc<AppState>>,
+    ctx: Ctx,
+    Path(id): Path<String>,
+    Json(body): Json<CreateOtpBody>,
+) -> ApiResult<Response> {
+    require(&ctx, Scope::Write)?;
+    must_account(&state, &ctx, &id)?;
+    let out = crate::otp::create_otp(
+        &state,
+        &ctx.auth.actor,
+        &id,
+        crate::otp::CreateOtp {
+            to: body.to,
+            purpose: body.purpose,
+            template_name: body.template_name,
+            language: body.language,
+            ttl_seconds: body.ttl_seconds,
+            label: body.label,
+        },
+    )
+    .await
+    .map_err(|e| otp_error(e, &ctx.req_id))?;
+    Ok((StatusCode::CREATED, Json(out)).into_response())
+}
+
+#[derive(Deserialize)]
+struct VerifyOtpBody {
+    challenge_id: Option<String>,
+    to: Option<String>,
+    purpose: Option<String>,
+    code: String,
+}
+
+async fn verify_otp(
+    State(state): State<Arc<AppState>>,
+    ctx: Ctx,
+    Path(id): Path<String>,
+    Json(body): Json<VerifyOtpBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require(&ctx, Scope::Write)?;
+    must_account(&state, &ctx, &id)?;
+    let out = crate::otp::verify_otp(
+        &state,
+        &ctx.auth.actor,
+        &id,
+        crate::otp::VerifyOtp {
+            challenge_id: body.challenge_id,
+            to: body.to,
+            purpose: body.purpose,
+            code: body.code,
+        },
+    )
+    .map_err(|e| otp_error(e, &ctx.req_id))?;
+    Ok(Json(out))
+}
+
 #[derive(Deserialize)]
 struct MetaVerifyQuery {
     #[serde(rename = "hub.mode")]
@@ -1511,6 +1601,11 @@ const WEBHOOK_EVENTS: &[&str] = &[
     "message.received",
     "message.sent",
     "message.status",
+    "contact.opt_in",
+    "contact.opt_out",
+    "otp.sent",
+    "otp.verified",
+    "otp.failed",
     "account.status",
     "call.ringing",
     "call.connected",

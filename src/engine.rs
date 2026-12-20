@@ -176,6 +176,19 @@ impl WaEngine for MockEngine {
         Ok(format!("mock-media-{}", crate::util::random_hex(8)))
     }
 
+    /// Demo template send: accepts the components (which may carry an OTP
+    /// code) and deliberately drops them — nothing is stored or logged.
+    async fn send_template(
+        &self,
+        _to_jid: &str,
+        _name: &str,
+        _language: &str,
+        _components: Option<serde_json::Value>,
+    ) -> Result<String, String> {
+        self.require_connected()?;
+        Ok(format!("mock-template-{}", crate::util::random_hex(8)))
+    }
+
     async fn presence(&self, _to_jid: &str, _state: &str) -> Result<(), String> {
         self.require_connected()
     }

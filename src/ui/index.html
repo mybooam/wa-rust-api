@@ -301,6 +301,40 @@
           </form>
         </article>
 
+
+        <article class="card" id="otp-card">
+          <div class="card-header">
+            <div>
+              <h2>Website OTP (WhatsApp login code)</h2>
+              <p class="muted">Send a 6-digit code via the official Authentication template and
+              verify it here. Codes are stored hashed only; the code itself is never shown for
+              official accounts (mock demo shows a clearly-labelled demo code).</p>
+            </div>
+          </div>
+          <form id="otp-send-form" class="form">
+            <label class="field"><span>Account</span><select id="otp-account"></select></label>
+            <div class="form-row">
+              <label class="field"><span>Phone number</span>
+                <input id="otp-to" type="tel" placeholder="+6281234567890" required></label>
+              <label class="field"><span>Purpose</span>
+                <input id="otp-purpose" type="text" placeholder="login" maxlength="32"></label>
+            </div>
+            <button class="button button-primary" type="submit">Send OTP code</button>
+            <p id="otp-send-status" class="muted"></p>
+          </form>
+          <form id="otp-verify-form" class="form">
+            <div class="form-row">
+              <label class="field"><span>Challenge ID</span>
+                <input id="otp-challenge" type="text" placeholder="otp_…" autocomplete="off"></label>
+              <label class="field"><span>Code</span>
+                <input id="otp-code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6"
+                  placeholder="123456" autocomplete="one-time-code" required></label>
+            </div>
+            <button class="button" type="submit">Verify code</button>
+            <p id="otp-verify-status" class="muted"></p>
+          </form>
+        </article>
+
         <article class="card" id="embedded-card">
           <div class="card-header">
             <div>

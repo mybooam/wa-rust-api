@@ -451,7 +451,7 @@ impl AppState {
         }
     }
 
-    fn check_not_opted_out(&self, account_id: &str, to_jid: &str) -> Result<(), String> {
+    pub fn check_not_opted_out(&self, account_id: &str, to_jid: &str) -> Result<(), String> {
         if let Some(c) = self.db.get_consent(account_id, to_jid) {
             if c.status == "opted_out" {
                 return Err("opt_in_required: contact has opted out; do not message them".into());
@@ -487,6 +487,49 @@ impl AppState {
             direction: "outgoing".into(),
             kind: "template".into(),
             body: Some(format!("template:{name}:{language}")),
+            media_url: None,
+            status: "sent".into(),
+            origin: origin.to_string(),
+            created_at: crate::util::now_unix(),
+        };
+        msg.id = self.db.insert_message(&msg);
+        self.dispatch_event(
+            "message.sent",
+            Some(account_id),
+            serde_json::to_value(&msg).unwrap_or_default(),
+        );
+        Ok(msg)
+    }
+
+    /// Send a WhatsApp Authentication-template OTP. Unlike marketing
+    /// templates this is user-requested (the user asked the website for a
+    /// login code), so the marketing opt-in guard does not apply — but an
+    /// explicit opt-out is always honored. The code lives only inside the
+    /// template components handed to Meta; the persisted message body and
+    /// the `message.sent` event carry template name/language only.
+    pub async fn send_otp_template(
+        &self,
+        account_id: &str,
+        to_jid: &str,
+        name: &str,
+        language: &str,
+        components: serde_json::Value,
+        origin: &str,
+    ) -> Result<Message, String> {
+        self.check_not_opted_out(account_id, to_jid)?;
+        let engine = self.get_or_create_engine(account_id)?;
+        let message_id = engine
+            .send_template(to_jid, name, language, Some(components))
+            .await?;
+        self.metrics.messages_sent.fetch_add(1, Ordering::Relaxed);
+        let mut msg = Message {
+            id: 0,
+            account_id: account_id.to_string(),
+            chat_jid: to_jid.to_string(),
+            message_id,
+            direction: "outgoing".into(),
+            kind: "template".into(),
+            body: Some(format!("template:{name}:{language}:authentication")),
             media_url: None,
             status: "sent".into(),
             origin: origin.to_string(),
