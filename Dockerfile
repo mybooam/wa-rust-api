@@ -4,8 +4,8 @@
 # Static musl build so the runtime image can be distroless/static.
 FROM rust:1-bookworm AS builder
 
-# Cargo features to build with, e.g. FEATURES=whatsapp or FEATURES=whatsapp-voip.
-# Empty (default) builds the mock engine only.
+# Optional Cargo features (e.g. mimalloc). The official Cloud API engine
+# and the mock demo engine are always built in.
 ARG FEATURES=""
 
 RUN apt-get update \
@@ -36,7 +36,7 @@ COPY --from=builder /wa-rust-api /usr/local/bin/wa-rust-api
 # loopback only (see docker-compose.yml) and terminate TLS in a proxy.
 ENV WA_BIND=0.0.0.0:8080 \
     WA_DATA_DIR=/data \
-    WA_ENGINE=mock
+    WA_ENGINE=cloud
 
 VOLUME ["/data"]
 EXPOSE 8080

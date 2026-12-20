@@ -9,24 +9,30 @@ available, or by opening a minimal issue that says you have a security report
 publish working exploits against other people's deployments.
 
 Include, where possible: the affected version or commit, the configuration
-(engine, features, relevant environment variables with values redacted), and
-steps to reproduce against your own mock-mode instance. There is no bug
+(engine, relevant environment variables with values redacted), and steps
+to reproduce against your own mock-demo instance. There is no bug
 bounty; this is a small open-source project maintained on a best-effort
 basis.
 
 ## Threat model and honest limits
 
-wa-rust-api is an **unofficial WhatsApp client**. Beyond ordinary web-service
-risks:
+wa-rust-api is **third-party software for the official WhatsApp Business
+Platform (Cloud API)**; it is not affiliated with Meta or WhatsApp, and it
+contains no linked-device client. Beyond ordinary web-service risks:
 
-- WhatsApp may restrict or ban accounts used with it (Terms of Service).
-  That is a product risk, not a security boundary this project can fix.
-- The data directory (`WA_DATA_DIR`) contains live WhatsApp session material.
-  Anyone who can read it can impersonate the paired accounts. Protect it
-  like a private key, including in backups and Docker volumes.
-- The real WhatsApp adapter (`--features whatsapp`) is experimental and has
-  not been proven against a real account by the authors of the initial code.
-  The mock engine is the safe evaluation mode.
+- **Cloud API credentials are the keys to a business number.** The data
+  directory (`WA_DATA_DIR`) holds AES-256-GCM-encrypted access tokens and
+  app secrets plus message history and consent records. Anyone with the
+  data directory **and** `WA_ENCRYPTION_KEY` can send as your business
+  (and Meta will bill you). Protect both, separately, including backups.
+- **Meta policy risk remains yours.** Opt-in enforcement, template rules,
+  and the 24-hour window are built in, but message content, commerce
+  policy, and quality-rating consequences are the operator's
+  responsibility (docs/COMPLIANCE.md). Meta can restrict numbers that
+  violate its policies.
+- The cloud engine and Embedded Signup are proven against a local mock
+  Graph API, **not yet against real Meta credentials**. The mock demo
+  engine never talks to WhatsApp and is the safe evaluation mode.
 - Voice calls are signaling only; there is no media plane to secure yet.
 
 ## Built-in protections
@@ -37,9 +43,11 @@ risks:
   matching the token issued at login / `GET /ui/session`.
 - **API keys**: scoped (`read` / `write` / `admin`), optionally expiring,
   shown once at creation, stored hashed, revocable immediately.
-- **Dashboard CSP**: the embedded UI uses no inline scripts or styles and no
-  external assets (`script-src 'self'`), so the UI does not depend on or
-  leak data to any CDN.
+- **Dashboard CSP**: the embedded UI uses no inline scripts or styles. The
+  only external origin allowed is Meta's own `connect.facebook.net` (plus
+  Facebook frame/connect origins) for the optional Embedded Signup SDK,
+  which the UI loads **only** when an operator configures
+  `WA_META_APP_ID`/`WA_META_CONFIG_ID` and clicks launch.
 - **Webhook signatures**: deliveries carry
   `X-Wa-Signature: t=<unix>,v1=<HMAC-SHA256(secret, "<t>.<body>")>`.
   Receivers must verify the signature and timestamp freshness and
@@ -50,7 +58,8 @@ risks:
   private/loopback addresses are rejected by default
   (`WA_ALLOW_PRIVATE_WEBHOOKS=false`, `WA_CHATWOOT_ALLOW_PRIVATE=false`).
 - **Secrets at rest**: with `WA_ENCRYPTION_KEY` set (32-byte hex), stored
-  webhook and Chatwoot secrets are encrypted in the data directory.
+  Cloud API, webhook, and Chatwoot secrets are AES-256-GCM encrypted.
+  Saving Cloud API credentials is refused without the key.
 - **Rate limiting**: `WA_RATE_LIMIT_PER_MIN` (default 120) per client.
 - **Audit log**: administrative and API actions are recorded and viewable in
   the dashboard / `GET /api/v1/audit`.
@@ -79,7 +88,7 @@ These are **not** handled for you:
    you no longer recognise.
 5. **Encryption key custody.** `WA_ENCRYPTION_KEY` decrypts stored secrets.
    Keep it in a secret manager separate from data-directory backups; losing
-   it means re-entering webhook/Chatwoot secrets.
+   it means re-entering Cloud API/webhook/Chatwoot secrets.
 6. **SSRF switches stay off** unless you fully trust every user who can
    create webhooks or set Chatwoot config. `WA_ALLOW_PRIVATE_WEBHOOKS=true`
    lets webhook creators reach internal services from the server.
@@ -88,8 +97,9 @@ These are **not** handled for you:
 8. **MCP send access.** `WA_MCP_ALLOW_SEND` defaults to `false` so AI agents
    can read but not message real people. Only enable it deliberately, with a
    scoped API key (`WA_MCP_API_KEY`).
-9. **Backups are secrets.** `WA_DATA_DIR` backups contain WhatsApp sessions
-   and (encrypted) integration secrets. Encrypt backups and restrict access.
+9. **Backups are secrets.** `WA_DATA_DIR` backups contain encrypted Cloud
+   API credentials, message history, and consent records. Encrypt backups,
+   restrict access, and keep `WA_ENCRYPTION_KEY` separate from them.
 10. **Updates.** Rebuild regularly to pick up Rust dependency fixes; CI runs
     `cargo audit` (non-blocking) to surface known vulnerabilities.
 
@@ -97,7 +107,6 @@ These are **not** handled for you:
 
 Only the latest release / `main` branch receives security fixes. There are
 no long-term support branches.
-
 
 ## Official Cloud API credentials
 

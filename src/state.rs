@@ -135,13 +135,11 @@ impl AppState {
     pub fn engine_kind_str(&self) -> &'static str {
         match self.cfg.engine {
             EngineKind::Mock => "mock",
-            EngineKind::WhatsApp => "whatsapp",
             EngineKind::Cloud => "cloud",
         }
     }
 
-    /// Engine for a specific account (accounts carry their own engine, so
-    /// official `cloud` accounts can mix with mock/unofficial ones).
+    /// Engine for a specific account (`cloud` official, or `mock` demo).
     pub fn account_engine_str(&self, account_id: &str) -> String {
         self.db
             .get_account(account_id)
@@ -166,21 +164,7 @@ impl AppState {
                 self.db.clone(),
                 self.event_tx.clone(),
             )),
-            "whatsapp" => {
-                #[cfg(feature = "whatsapp")]
-                {
-                    Arc::new(crate::wa::WhatsAppEngine::new(
-                        account_id.to_string(),
-                        self.cfg.account_dir(account_id),
-                        self.event_tx.clone(),
-                    ))
-                }
-                #[cfg(not(feature = "whatsapp"))]
-                {
-                    return Err("engine=whatsapp requires building with --features whatsapp".into());
-                }
-            }
-            _ => {
+            "mock" => {
                 let mock = Arc::new(MockEngine::new(
                     account_id.to_string(),
                     self.event_tx.clone(),
@@ -190,6 +174,13 @@ impl AppState {
                     .unwrap_or_else(|p| p.into_inner())
                     .insert(account_id.to_string(), mock.clone());
                 mock
+            }
+            other => {
+                return Err(format!(
+                    "account engine '{other}' is not supported: this build is official-only \
+                     (cloud) plus the mock demo. Legacy unofficial accounts must be \
+                     recreated as official cloud accounts; they are never run silently."
+                ));
             }
         };
         self.engines
@@ -296,28 +287,8 @@ impl AppState {
 
     async fn handle_engine_event(self: &Arc<Self>, ev: EngineEvent) {
         match ev {
-            EngineEvent::QrCode {
-                account_id,
-                payload,
-            } => {
-                self.db.set_account_status(&account_id, "pairing");
-                self.db.set_account_qr(&account_id, Some(&payload));
-                self.dispatch_event(
-                    "account.status",
-                    Some(&account_id),
-                    serde_json::json!({"status": "pairing", "qr_available": true}),
-                );
-            }
-            EngineEvent::PairCode { account_id, code } => {
-                self.db.set_account_status(&account_id, "pairing");
-                self.db.set_pair_code(&account_id, Some(&code));
-            }
             EngineEvent::Status { account_id, status } => {
                 self.db.set_account_status(&account_id, &status);
-                if status == "connected" {
-                    self.db.set_account_qr(&account_id, None);
-                    self.db.set_pair_code(&account_id, None);
-                }
                 self.dispatch_event(
                     "account.status",
                     Some(&account_id),
@@ -376,6 +347,50 @@ impl AppState {
             .messages_received
             .fetch_add(1, Ordering::Relaxed);
         msg.id = self.db.insert_message(&msg);
+        // Consent bookkeeping: STOP/BERHENTI opts the contact out
+        // immediately; a user-initiated message records implicit opt-in
+        // (service conversation) when no consent record exists yet. An
+        // explicit opt-out is never silently reversed by a later message.
+        let keyword = msg
+            .body
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        if matches!(
+            keyword.as_str(),
+            "STOP" | "BERHENTI" | "UNSUBSCRIBE" | "OPT OUT" | "OPTOUT"
+        ) {
+            let consent = self.db.upsert_consent(
+                &msg.account_id,
+                &msg.chat_jid,
+                "opted_out",
+                "inbound_keyword",
+                Some("keyword opt-out"),
+            );
+            self.dispatch_event(
+                "contact.opt_out",
+                Some(&msg.account_id),
+                serde_json::to_value(&consent).unwrap_or_default(),
+            );
+        } else if self
+            .db
+            .get_consent(&msg.account_id, &msg.chat_jid)
+            .is_none()
+        {
+            let consent = self.db.upsert_consent(
+                &msg.account_id,
+                &msg.chat_jid,
+                "opted_in",
+                "inbound_message",
+                Some("user-initiated conversation (24h window)"),
+            );
+            self.dispatch_event(
+                "contact.opt_in",
+                Some(&msg.account_id),
+                serde_json::to_value(&consent).unwrap_or_default(),
+            );
+        }
         self.dispatch_event(
             "message.received",
             Some(&msg.account_id),
@@ -420,6 +435,31 @@ impl AppState {
         }
     }
 
+    /// Business-initiated sends require recorded opt-in (default on).
+    pub fn check_opt_in(&self, account_id: &str, to_jid: &str) -> Result<(), String> {
+        if !self.cfg.require_opt_in {
+            return Ok(());
+        }
+        match self.db.get_consent(account_id, to_jid) {
+            Some(c) if c.status == "opted_in" => Ok(()),
+            Some(_) => Err("opt_in_required: contact has opted out; do not message them".into()),
+            None => Err(
+                "opt_in_required: no recorded opt-in for this contact; record consent \
+                 via POST /api/v1/accounts/{id}/consents before business-initiated sends"
+                    .into(),
+            ),
+        }
+    }
+
+    fn check_not_opted_out(&self, account_id: &str, to_jid: &str) -> Result<(), String> {
+        if let Some(c) = self.db.get_consent(account_id, to_jid) {
+            if c.status == "opted_out" {
+                return Err("opt_in_required: contact has opted out; do not message them".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Send an approved template message (official cloud engine only;
     /// allowed outside the 24h window).
     pub async fn send_template(
@@ -431,7 +471,9 @@ impl AppState {
         components: Option<serde_json::Value>,
         origin: &str,
     ) -> Result<Message, String> {
-        // Templates are allowed outside the 24h window: no window check.
+        // Templates are allowed outside the 24h window: no window check,
+        // but business-initiated template sends require recorded opt-in.
+        self.check_opt_in(account_id, to_jid)?;
         let engine = self.get_or_create_engine(account_id)?;
         let message_id = engine
             .send_template(to_jid, name, language, components)
@@ -469,6 +511,7 @@ impl AppState {
         media: Option<(&str, &str, Option<&str>)>, // (kind, url, caption)
         origin: &str,
     ) -> Result<Message, String> {
+        self.check_not_opted_out(account_id, to_jid)?;
         self.check_cloud_window(account_id, to_jid)?;
         let engine = self.get_or_create_engine(account_id)?;
         let (kind, body, media_url, message_id) = match (text, media) {

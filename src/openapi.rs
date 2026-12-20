@@ -5,34 +5,24 @@
 pub fn spec() -> serde_json::Value {
     let ops: &[(&str, &str, &str)] = &[
         ("get", "/accounts", "List accounts"),
-        ("post", "/accounts", "Create account {id?,name,phone?}"),
+        ("post", "/accounts", "Create account {id?,name,phone?,engine?:cloud|mock}"),
         ("get", "/accounts/{id}", "Get account"),
         (
             "delete",
             "/accounts/{id}",
-            "Delete account and its session files (admin)",
+            "Delete account and stored credentials (admin)",
         ),
-        ("post", "/accounts/{id}/connect", "Connect / start pairing"),
+        ("post", "/accounts/{id}/connect", "Connect (cloud: verify config; mock: demo)"),
         ("post", "/accounts/{id}/disconnect", "Disconnect"),
         (
-            "get",
-            "/accounts/{id}/qr",
-            "Current pairing QR payload + SVG",
-        ),
-        (
             "post",
-            "/accounts/{id}/pair-code",
-            "Pair with phone number {phone}",
-        ),
-        (
-            "post",
-            "/accounts/{id}/mock/scan",
-            "Mock only: simulate QR scan",
+            "/accounts/{id}/mock/connect",
+            "Mock demo only: simulate connect",
         ),
         (
             "post",
             "/accounts/{id}/mock/incoming",
-            "Mock only: simulate incoming {from,text}",
+            "Mock demo only: simulate incoming {from,text}",
         ),
         (
             "post",
@@ -58,6 +48,22 @@ pub fn spec() -> serde_json::Value {
             "delete",
             "/accounts/{id}/cloud",
             "Delete official Cloud API config (admin)",
+        ),
+        ("get", "/accounts/{id}/consents", "List contact opt-in/opt-out records"),
+        (
+            "post",
+            "/accounts/{id}/consents",
+            "Record consent {to,status:opted_in|opted_out,source?,note?}",
+        ),
+        (
+            "get",
+            "/embedded-signup/config",
+            "Embedded Signup availability + public app/config IDs",
+        ),
+        (
+            "post",
+            "/embedded-signup/complete",
+            "Complete Embedded Signup {account_id,code,waba_id,phone_number_id,pin?} (admin)",
         ),
         ("get", "/accounts/{id}/chats", "List chats (incl. 24h window state)"),
         (
@@ -118,7 +124,7 @@ pub fn spec() -> serde_json::Value {
                 "401": {"description": "Unauthorized"},
                 "403": {"description": "Insufficient scope"},
                 "404": {"description": "Not found"},
-                "409": {"description": "Conflict / 24h window_closed (send a template)"},
+                "409": {"description": "Conflict / window_closed / opt_in_required"},
                 "422": {"description": "Engine error (incl. mapped Meta Graph errors)"},
                 "429": {"description": "Rate limited"}
             }
@@ -129,7 +135,7 @@ pub fn spec() -> serde_json::Value {
         "info": {
             "title": "wa-rust-api",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "WhatsApp REST API in full Rust. Timestamps are unix seconds. \
+            "description": "Third-party platform for the official WhatsApp Business Platform (Cloud API), in full Rust. Not affiliated with Meta or WhatsApp. Timestamps are unix seconds. \
                             Errors: {error:{code,message,request_id}}. Webhooks are signed \
                             X-Wa-Signature: t=<unix>,v1=<hmac-sha256(secret, \"<t>.<body>\")>."
         },
@@ -143,8 +149,8 @@ pub fn spec() -> serde_json::Value {
                 "Account": {"type": "object", "properties": {
                     "id": {"type": "string"}, "name": {"type": "string"},
                     "phone": {"type": ["string", "null"]},
-                    "status": {"enum": ["disconnected", "pairing", "connected", "logged_out"]},
-                    "engine": {"enum": ["mock", "whatsapp", "cloud"]}, "official": {"type": "boolean"},
+                    "status": {"enum": ["disconnected", "connected"]},
+                    "engine": {"enum": ["cloud", "mock"]}, "official": {"type": "boolean"},
                     "created_at": {"type": "integer"}, "updated_at": {"type": "integer"}}},
                 "Message": {"type": "object", "properties": {
                     "id": {"type": "integer"}, "account_id": {"type": "string"},
@@ -154,6 +160,11 @@ pub fn spec() -> serde_json::Value {
                     "media_url": {"type": ["string", "null"]},
                     "status": {"type": "string"}, "origin": {"type": "string"},
                     "created_at": {"type": "integer"}}},
+                "Consent": {"type": "object", "properties": {
+                    "account_id": {"type": "string"}, "chat_jid": {"type": "string"},
+                    "status": {"enum": ["opted_in", "opted_out"]},
+                    "source": {"type": "string"}, "note": {"type": ["string", "null"]},
+                    "created_at": {"type": "integer"}, "updated_at": {"type": "integer"}}},
                 "Call": {"type": "object", "properties": {
                     "id": {"type": "string"}, "account_id": {"type": "string"},
                     "peer_jid": {"type": "string"}, "direction": {"type": "string"},

@@ -13,9 +13,8 @@ const state = {
   chats: [],
   selectedChatJid: null,
   lastIncomingMessageId: null,
-  pairingAccountId: null,
-  pairingDemo: false,
-  qrObjectUrl: null,
+  demoAccountId: null,
+  embedded: null,
   eventSource: null,
   refreshTimer: null,
   currentSection: "dashboard",
@@ -280,10 +279,8 @@ async function loadDashboard() {
   if (accounts.status === "fulfilled") {
     state.accounts = asArray(accounts.value, ["accounts"]);
     const connected = state.accounts.filter((a) => a.status === "connected").length;
-    const pairing = state.accounts.filter((a) => a.status === "pairing").length;
     $("stat-accounts").textContent = String(state.accounts.length);
-    $("stat-accounts-detail").textContent =
-      pairing > 0 ? pairing + " pairing" : "WhatsApp accounts";
+    $("stat-accounts-detail").textContent = "Official Cloud API / demo accounts";
     $("stat-connected").textContent = String(connected);
     $("stat-connected-detail").textContent =
       state.accounts.length === 0
@@ -316,6 +313,7 @@ async function loadDashboard() {
 
   $("dashboard-updated").textContent =
     "Updated " + new Date().toLocaleTimeString();
+  loadEmbeddedConfig().catch(() => {});
 }
 
 function chatwootSummary(status) {
@@ -356,7 +354,6 @@ function renderDashboardAccounts() {
     row.append(main, badge(account.status));
     if (account.engine === "mock") row.append(badge("demo", "demo"));
     if (account.engine === "cloud") row.append(badge("official", "official"));
-    if (account.engine === "whatsapp") row.append(badge("unofficial", "demo"));
     return row;
   }));
 }
@@ -364,7 +361,7 @@ function renderDashboardAccounts() {
 /* ---------------- accounts ---------------- */
 
 function populateAccountSelects() {
-  const selects = [$("chat-account"), $("call-account"), $("chatwoot-account"), $("cloud-account")];
+  const selects = [$("chat-account"), $("call-account"), $("chatwoot-account"), $("cloud-account"), $("consent-account"), $("embedded-account")];
   for (const select of selects) {
     const previous = select.value;
     select.replaceChildren(...state.accounts.map((account) => {
@@ -402,7 +399,6 @@ function renderAccounts() {
     row.append(main, badge(account.status));
     if (account.engine === "mock") row.append(badge("demo", "demo"));
     if (account.engine === "cloud") row.append(badge("official", "official"));
-    if (account.engine === "whatsapp") row.append(badge("unofficial", "demo"));
 
     const actions = el("div", "list-item-actions");
     if (account.status === "connected") {
@@ -412,7 +408,7 @@ function renderAccounts() {
       actions.append(button("Connect", "button button-small button-primary", () =>
         accountAction(account, "connect")));
     }
-    actions.append(button("Pair / QR", "button button-small", () => openPairing(account)));
+    if (account.engine === "mock") actions.append(button("Demo tools", "button button-small", () => openDemo(account)));
     actions.append(button("Delete", "button button-small button-danger", () =>
       deleteAccount(account)));
     row.append(actions);
@@ -427,7 +423,6 @@ async function accountAction(account, action) {
     toast(action === "connect" ? "Connecting" : "Disconnected",
       (account.name || account.id) + ": " + action + " requested.", "success");
     await loadAccounts();
-    if (action === "connect") openPairing(account);
   } catch (error) {
     toastError(error);
   }
@@ -435,11 +430,11 @@ async function accountAction(account, action) {
 
 async function deleteAccount(account) {
   if (!window.confirm("Delete account \"" + (account.name || account.id) +
-      "\"? Its session and local history will be removed.")) return;
+      "\"? Its local history and stored credentials will be removed.")) return;
   try {
     await api("/api/v1/accounts/" + encodeURIComponent(account.id), { method: "DELETE" });
     toast("Account deleted", account.name || account.id, "success");
-    if (state.pairingAccountId === account.id) closePairing();
+    if (state.demoAccountId === account.id) closeDemo();
     await loadAccounts();
   } catch (error) {
     toastError(error);
@@ -459,7 +454,7 @@ async function createAccount(event) {
       toast("Account created", (account && account.name) || body.name, "success");
       $("account-form").reset();
       await loadAccounts();
-      if (account && account.id && account.engine !== "cloud") openPairing(account);
+      if (account && account.id && account.engine === "mock") openDemo(account);
       if (account && account.engine === "cloud") {
         $("cloud-account").value = account.id;
         toast("Cloud account created", "Now save its Cloud API config below.", "success");
@@ -470,102 +465,29 @@ async function createAccount(event) {
   });
 }
 
-/* Pairing panel */
+/* Demo panel (mock engine only) */
 
-function openPairing(account) {
-  state.pairingAccountId = account.id;
-  state.pairingDemo = account.engine === "mock";
-  $("pairing-panel").hidden = false;
-  $("pairing-title").textContent = "Pair " + (account.name || account.id);
-  $("pairing-subtitle").textContent =
-    "Status: " + account.status + (account.engine ? " · Engine: " + account.engine : "");
-  if (account.phone) $("pair-phone").value = account.phone;
-  updateMockVisibility();
-  $("pairing-panel").scrollIntoView({ behavior: "smooth", block: "start" });
-  loadQr().catch(() => {});
+function openDemo(account) {
+  state.demoAccountId = account.id;
+  $("demo-panel").hidden = false;
+  $("demo-title").textContent = "Demo tools: " + (account.name || account.id);
+  $("demo-subtitle").textContent =
+    "Status: " + account.status + " · Mock engine — nothing reaches WhatsApp.";
+  $("demo-panel").scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
-function closePairing() {
-  state.pairingAccountId = null;
-  $("pairing-panel").hidden = true;
-  if (state.qrObjectUrl) {
-    URL.revokeObjectURL(state.qrObjectUrl);
-    state.qrObjectUrl = null;
-  }
+function closeDemo() {
+  state.demoAccountId = null;
+  $("demo-panel").hidden = true;
 }
 
-function updateMockVisibility() {
-  $("mock-scan").hidden = !state.pairingDemo;
-  $("mock-incoming-box").hidden = !state.pairingDemo;
-}
-
-async function loadQr() {
-  if (!state.pairingAccountId) return;
-  const result = await api(
-    "/api/v1/accounts/" + encodeURIComponent(state.pairingAccountId) + "/qr");
-  state.pairingDemo = Boolean(result && result.demo) || state.pairingDemo;
-  updateMockVisibility();
-
-  const container = $("qr-container");
-  if (state.qrObjectUrl) {
-    URL.revokeObjectURL(state.qrObjectUrl);
-    state.qrObjectUrl = null;
-  }
-  const svg = result && result.qr_svg;
-  if (svg) {
-    const img = el("img");
-    img.alt = "WhatsApp pairing QR code";
-    if (typeof svg === "string" && svg.trim().startsWith("<")) {
-      state.qrObjectUrl = URL.createObjectURL(
-        new Blob([svg], { type: "image/svg+xml" }));
-      img.src = state.qrObjectUrl;
-    } else {
-      img.src = String(svg);
-    }
-    container.replaceChildren(img);
-  } else {
-    emptyNote(container,
-      result && result.status === "connected"
-        ? "This account is already connected."
-        : "No QR code available yet. Connect the account, then retry.");
-  }
-
-  $("qr-status").textContent =
-    "Status: " + ((result && result.status) || "unknown") +
-    (state.pairingDemo ? " · Mock engine (demo)" : "");
-  const payload = result && result.qr_payload;
-  $("qr-payload-details").hidden = !payload;
-  if (payload) $("qr-payload").textContent = payload;
-}
-
-async function requestPairCode(event) {
-  event.preventDefault();
-  if (!state.pairingAccountId) return;
-  const phone = $("pair-phone").value.trim();
-  await withBusy($("pair-code-form"), async () => {
-    try {
-      const result = await api(
-        "/api/v1/accounts/" + encodeURIComponent(state.pairingAccountId) + "/pair-code",
-        { method: "POST", body: { phone } });
-      const box = $("pair-code-result");
-      box.textContent = (result && result.pair_code) || "";
-      box.hidden = !box.textContent;
-      toast("Pair code ready", "Enter it in WhatsApp under Linked devices.", "success");
-      await loadAccounts();
-    } catch (error) {
-      toastError(error);
-    }
-  });
-}
-
-async function mockScan() {
-  if (!state.pairingAccountId) return;
+async function mockConnect() {
+  if (!state.demoAccountId) return;
   try {
-    await api("/api/v1/accounts/" + encodeURIComponent(state.pairingAccountId) +
-      "/mock/scan", { method: "POST", body: {} });
-    toast("Mock scan simulated", "The mock account should now be connected.", "success");
+    await api("/api/v1/accounts/" + encodeURIComponent(state.demoAccountId) +
+      "/mock/connect", { method: "POST", body: {} });
+    toast("Demo connected", "The mock account should now be connected.", "success");
     await loadAccounts();
-    await loadQr().catch(() => {});
   } catch (error) {
     toastError(error);
   }
@@ -573,14 +495,14 @@ async function mockScan() {
 
 async function mockIncoming(event) {
   event.preventDefault();
-  if (!state.pairingAccountId) return;
+  if (!state.demoAccountId) return;
   const body = {
     from: $("mock-from").value.trim(),
     text: $("mock-text").value,
   };
   await withBusy($("mock-incoming-form"), async () => {
     try {
-      await api("/api/v1/accounts/" + encodeURIComponent(state.pairingAccountId) +
+      await api("/api/v1/accounts/" + encodeURIComponent(state.demoAccountId) +
         "/mock/incoming", { method: "POST", body });
       toast("Incoming message injected", body.from, "success");
       $("mock-text").value = "";
@@ -588,6 +510,140 @@ async function mockIncoming(event) {
       toastError(error);
     }
   });
+}
+
+/* Consents */
+
+async function recordConsent(event) {
+  event.preventDefault();
+  const accountId = $("consent-account").value;
+  if (!accountId) { toast("No account", "Create an account first.", "error"); return; }
+  const body = {
+    to: $("consent-to").value.trim(),
+    status: $("consent-status").value,
+    source: $("consent-source").value.trim() || undefined,
+    note: $("consent-note").value.trim() || undefined,
+  };
+  await withBusy($("consent-form"), async () => {
+    try {
+      await api("/api/v1/accounts/" + encodeURIComponent(accountId) + "/consents",
+        { method: "POST", body });
+      toast("Consent recorded", body.to + " → " + body.status, "success");
+      await loadConsents();
+    } catch (error) { toastError(error); }
+  });
+}
+
+async function loadConsents() {
+  const accountId = $("consent-account").value;
+  const container = $("consent-list");
+  if (!accountId) { emptyNote(container, "Create an account first."); return; }
+  const payload = await api("/api/v1/accounts/" + encodeURIComponent(accountId) + "/consents");
+  const rows = asArray(payload, ["consents"]);
+  if (rows.length === 0) { emptyNote(container, "No consent records yet."); return; }
+  container.replaceChildren(...rows.map((c) => {
+    const row = el("div", "list-item");
+    const main = el("div", "list-item-main");
+    main.append(el("div", "list-item-title", c.chat_jid));
+    main.append(el("div", "list-item-meta",
+      c.source + " · " + formatTime(c.updated_at) + (c.note ? " · " + c.note : "")));
+    row.append(main, badge(c.status === "opted_in" ? "opted in" : "opted out",
+      c.status === "opted_in" ? "official" : "demo"));
+    return row;
+  }));
+}
+
+/* Embedded Signup: the Facebook JS SDK is loaded only when the server
+   reports WA_META_APP_ID + WA_META_CONFIG_ID configured. */
+
+async function loadEmbeddedConfig() {
+  try {
+    const cfg = await api("/api/v1/embedded-signup/config");
+    state.embedded = cfg;
+    $("embedded-note").textContent = cfg.note || "";
+    $("embedded-launch").disabled = !cfg.enabled;
+  } catch (error) {
+    $("embedded-note").textContent = "Embedded Signup status unavailable.";
+  }
+}
+
+function loadFacebookSdk(appId, version) {
+  return new Promise((resolve, reject) => {
+    if (window.FB) { resolve(window.FB); return; }
+    window.fbAsyncInit = function () {
+      window.FB.init({ appId: appId, autoLogAppEvents: true, xfbml: false, version: version });
+      resolve(window.FB);
+    };
+    const script = document.createElement("script");
+    script.src = "https://connect.facebook.net/en_US/sdk.js";
+    script.async = true;
+    script.defer = true;
+    script.crossOrigin = "anonymous";
+    script.onerror = () => reject(new Error("Failed to load Facebook SDK"));
+    document.head.append(script);
+  });
+}
+
+async function launchEmbeddedSignup(event) {
+  event.preventDefault();
+  const cfg = state.embedded;
+  const accountId = $("embedded-account").value;
+  if (!cfg || !cfg.enabled || !accountId) return;
+  const status = $("embedded-status");
+  status.textContent = "Loading Meta signup…";
+  try {
+    const FB = await loadFacebookSdk(cfg.app_id, cfg.graph_version || "v27.0");
+    let session = null;
+    const listener = (ev) => {
+      if (!String(ev.origin).endsWith("facebook.com")) return;
+      try {
+        const data = typeof ev.data === "string" ? JSON.parse(ev.data) : ev.data;
+        if (data && data.type === "WA_EMBEDDED_SIGNUP" && data.data) session = data.data;
+      } catch (_) { /* ignore non-JSON messages */ }
+    };
+    window.addEventListener("message", listener);
+    const code = await new Promise((resolve, reject) => {
+      FB.login((response) => {
+        if (response && response.authResponse && response.authResponse.code) {
+          resolve(response.authResponse.code);
+        } else {
+          reject(new Error("Embedded Signup was cancelled or returned no code"));
+        }
+      }, {
+        config_id: cfg.config_id,
+        response_type: "code",
+        override_default_response_type: true,
+        extras: { sessionInfoVersion: "3" },
+      });
+    });
+    window.removeEventListener("message", listener);
+    // Session info can arrive slightly after the code; wait briefly.
+    for (let i = 0; i < 20 && !session; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (!session || !session.waba_id || !session.phone_number_id) {
+      throw new Error("Meta returned a code but no WABA/phone number IDs");
+    }
+    status.textContent = "Completing signup on the server…";
+    const pin = $("embedded-pin").value.trim();
+    const result = await api("/api/v1/embedded-signup/complete", {
+      method: "POST",
+      body: {
+        account_id: accountId,
+        code: code,
+        waba_id: String(session.waba_id),
+        phone_number_id: String(session.phone_number_id),
+        pin: pin || undefined,
+      },
+    });
+    status.textContent = "Connected. Webhook: " + location.origin + result.webhook_url_path +
+      " · verify token: " + result.verify_token;
+    toast("Embedded Signup complete", "Official account connected.", "success");
+    await loadAccounts();
+  } catch (error) {
+    status.textContent = "";
+    toastError(error);
+  }
 }
 
 /* ---------------- chats ---------------- */
@@ -1265,9 +1321,6 @@ function scheduleLightRefresh(type, event) {
         jobs.push(loadThread().catch(() => {}));
       }
     }
-    if (state.pairingAccountId && type === "account.status") {
-      jobs.push(loadQr().catch(() => {}));
-    }
     Promise.allSettled(jobs);
   }, 400);
 }
@@ -1309,11 +1362,12 @@ function init() {
     emptyNote($("recent-events"), "No live events received yet."));
 
   $("account-form").addEventListener("submit", createAccount);
-  $("pairing-close").addEventListener("click", closePairing);
-  $("qr-refresh").addEventListener("click", () => loadQr().catch(toastError));
-  $("mock-scan").addEventListener("click", mockScan);
-  $("pair-code-form").addEventListener("submit", requestPairCode);
+  $("demo-close").addEventListener("click", closeDemo);
+  $("mock-connect").addEventListener("click", () => mockConnect().catch(toastError));
   $("mock-incoming-form").addEventListener("submit", mockIncoming);
+  $("consent-form").addEventListener("submit", recordConsent);
+  $("consent-load").addEventListener("click", () => loadConsents().catch(toastError));
+  $("embedded-form").addEventListener("submit", launchEmbeddedSignup);
 
   $("chat-account").addEventListener("change", () => {
     state.selectedChatJid = null;

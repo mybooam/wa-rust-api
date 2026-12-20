@@ -153,7 +153,7 @@
           <div class="section-header">
             <div>
               <h1 id="accounts-title">Accounts</h1>
-              <p>Create WhatsApp accounts, pair them by QR or pair code, and control their connection.</p>
+              <p>Official Cloud API accounts (Meta) plus a clearly-labelled demo engine that never talks to WhatsApp. No linked-device pairing is supported.</p>
             </div>
           </div>
           <div class="grid grid-sidebar">
@@ -175,9 +175,8 @@
                 <label class="field">
                   <span>Engine</span>
                   <select id="account-engine" name="engine">
-                    <option value="mock">Mock (demo)</option>
                     <option value="cloud">Official Cloud API (Meta)</option>
-                    <option value="whatsapp">Unofficial WhatsApp (QR, ban risk)</option>
+                    <option value="mock">Mock (demo, no WhatsApp)</option>
                   </select>
                 </label>
                 <button class="button button-primary" type="submit">Create account</button>
@@ -192,56 +191,30 @@
             </article>
           </div>
 
-          <article id="pairing-panel" class="card" hidden>
+          <article id="demo-panel" class="card" hidden>
             <div class="card-header">
               <div>
-                <h2 id="pairing-title">Pair account</h2>
-                <p id="pairing-subtitle" class="muted"></p>
+                <h2 id="demo-title">Demo account tools</h2>
+                <p id="demo-subtitle" class="muted">Mock engine only — nothing here reaches WhatsApp.</p>
               </div>
-              <button id="pairing-close" class="button button-ghost" type="button">Close</button>
+              <button id="demo-close" class="button button-ghost" type="button">Close</button>
             </div>
-            <div class="pairing-grid">
-              <div class="qr-box">
-                <div id="qr-container" class="qr-container">
-                  <p class="empty">Request a QR code to display it here.</p>
-                </div>
-                <p id="qr-status" class="muted"></p>
-                <div class="button-row">
-                  <button id="qr-refresh" class="button" type="button">Get QR code</button>
-                  <button id="mock-scan" class="button button-primary" type="button" hidden>Simulate QR scan (mock)</button>
-                </div>
-                <details id="qr-payload-details" hidden>
-                  <summary>QR payload</summary>
-                  <code id="qr-payload" class="code-block"></code>
-                </details>
-              </div>
-              <div>
-                <h3>Pair with phone number</h3>
-                <p class="muted">Enter the WhatsApp number, then type the returned code into WhatsApp under Linked devices.</p>
-                <form id="pair-code-form" class="form">
-                  <label class="field">
-                    <span>Phone number</span>
-                    <input id="pair-phone" name="phone" type="tel" maxlength="32" placeholder="+6281234567890" required>
-                  </label>
-                  <button class="button" type="submit">Request pair code</button>
-                </form>
-                <p id="pair-code-result" class="pair-code" hidden></p>
-
-                <div id="mock-incoming-box" hidden>
-                  <h3>Simulate incoming message (mock)</h3>
-                  <form id="mock-incoming-form" class="form">
-                    <label class="field">
-                      <span>From</span>
-                      <input id="mock-from" name="from" type="text" placeholder="+6281234567890 or 62812…@s.whatsapp.net" required>
-                    </label>
-                    <label class="field">
-                      <span>Text</span>
-                      <textarea id="mock-text" name="text" rows="3" placeholder="Hello from the mock engine" required></textarea>
-                    </label>
-                    <button class="button" type="submit">Inject incoming message</button>
-                  </form>
-                </div>
-              </div>
+            <div class="button-row">
+              <button id="mock-connect" class="button button-primary" type="button">Simulate connect (demo)</button>
+            </div>
+            <div id="mock-incoming-box">
+              <h3>Simulate incoming message (demo)</h3>
+              <form id="mock-incoming-form" class="form">
+                <label class="field">
+                  <span>From</span>
+                  <input id="mock-from" name="from" type="text" placeholder="+6281234567890" required>
+                </label>
+                <label class="field">
+                  <span>Text</span>
+                  <textarea id="mock-text" name="text" rows="3" placeholder="Hello from the demo engine" required></textarea>
+                </label>
+                <button class="button" type="submit">Inject incoming message</button>
+              </form>
             </div>
           </article>
         </section>
@@ -291,6 +264,57 @@
               <button id="cloud-load" class="button" type="button">Show current (masked)</button>
             </div>
             <p id="cloud-status" class="muted"></p>
+          </form>
+        </article>
+
+        <!-- Consents + Embedded Signup -->
+        <article class="card" id="consent-card">
+          <div class="card-header">
+            <div>
+              <h2>Contact consent (opt-in / opt-out)</h2>
+              <p class="muted">Business-initiated template sends require recorded opt-in.
+              A user-initiated message records implicit opt-in; STOP / BERHENTI opts out immediately.</p>
+            </div>
+          </div>
+          <form id="consent-form" class="form">
+            <label class="field"><span>Account</span><select id="consent-account"></select></label>
+            <div class="form-row">
+              <label class="field"><span>Contact number</span>
+                <input id="consent-to" type="tel" placeholder="+6281234567890" required></label>
+              <label class="field"><span>Status</span>
+                <select id="consent-status">
+                  <option value="opted_in">Opted in</option>
+                  <option value="opted_out">Opted out</option>
+                </select></label>
+            </div>
+            <div class="form-row">
+              <label class="field"><span>Source</span>
+                <input id="consent-source" type="text" placeholder="website_form" maxlength="64"></label>
+              <label class="field"><span>Note / evidence</span>
+                <input id="consent-note" type="text" placeholder="Checkbox on checkout, 2026-12-20" maxlength="500"></label>
+            </div>
+            <div class="button-row">
+              <button class="button button-primary" type="submit">Record consent</button>
+              <button id="consent-load" class="button" type="button">List consents</button>
+            </div>
+            <div id="consent-list" class="list"></div>
+          </form>
+        </article>
+
+        <article class="card" id="embedded-card">
+          <div class="card-header">
+            <div>
+              <h2>Embedded Signup (Tech Provider onboarding)</h2>
+              <p class="muted" id="embedded-note">Checking configuration…</p>
+            </div>
+          </div>
+          <form id="embedded-form" class="form">
+            <label class="field"><span>Local account to attach</span>
+              <select id="embedded-account"></select></label>
+            <label class="field"><span>Registration PIN <span class="muted">(optional, 6 digits; skip for coexistence)</span></span>
+              <input id="embedded-pin" type="password" inputmode="numeric" maxlength="6" autocomplete="off"></label>
+            <button id="embedded-launch" class="button button-primary" type="submit" disabled>Connect with Meta (Embedded Signup)</button>
+            <p id="embedded-status" class="muted"></p>
           </form>
         </article>
 

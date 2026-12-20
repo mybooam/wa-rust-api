@@ -1,4 +1,5 @@
-//! wa-rust-api — memory-efficient WhatsApp REST API in full Rust.
+//! wa-rust-api — third-party platform for the official WhatsApp Business
+//! Platform (Cloud API), in full Rust. Not affiliated with Meta/WhatsApp.
 //! Subcommands: `serve` (default), `mcp`, `hash-password`, `version`.
 
 mod api;
@@ -12,8 +13,6 @@ mod mcp;
 mod openapi;
 mod state;
 mod util;
-#[cfg(feature = "whatsapp")]
-mod wa;
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
@@ -89,11 +88,6 @@ type BuiltState = (
 
 fn build_state() -> Result<BuiltState, String> {
     let cfg = Config::from_env();
-    if cfg.engine == EngineKind::WhatsApp && !cfg!(feature = "whatsapp") {
-        return Err(
-            "WA_ENGINE=whatsapp but this binary was built without --features whatsapp".into(),
-        );
-    }
     let db = db::Db::open(&cfg.db_path())?;
     // Bootstrap API key from env (created once, only its hash is stored).
     if let Some(key) = &cfg.bootstrap_api_key {
@@ -136,7 +130,7 @@ async fn serve() -> Result<(), String> {
         );
     }
     if state.cfg.engine == EngineKind::Mock {
-        eprintln!("wa-rust-api: MOCK engine mode (no real WhatsApp). Build with --features whatsapp and WA_ENGINE=whatsapp for real accounts, or create cloud accounts for the official Cloud API.");
+        eprintln!("wa-rust-api: MOCK demo mode (never talks to WhatsApp). Create cloud accounts for the official Cloud API.");
     }
     if state.cfg.engine == EngineKind::Cloud {
         if let Err(e) = cloud::validate_graph_base(&state.cfg) {

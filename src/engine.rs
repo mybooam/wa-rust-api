@@ -1,6 +1,7 @@
-//! WhatsApp engine abstraction. The REST layer only talks to this trait, so
-//! the mock engine (default, for demos/CI) and the real whatsapp-rust
-//! adapter (`--features whatsapp`) are interchangeable per account.
+//! Engine abstraction. The only real engine is the official WhatsApp
+//! Business Platform (Cloud API) engine in `cloud.rs`; `MockEngine` is a
+//! demo for CI/UI development and never talks to WhatsApp. There is no
+//! linked-device / QR engine: that path is not supported.
 
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,17 +9,9 @@ use tokio::sync::mpsc;
 
 #[derive(Clone, Debug)]
 pub enum EngineEvent {
-    QrCode {
-        account_id: String,
-        payload: String,
-    },
-    PairCode {
-        account_id: String,
-        code: String,
-    },
     Status {
         account_id: String,
-        status: String, // pairing | connected | disconnected | logged_out
+        status: String, // connected | disconnected
     },
     IncomingMessage {
         account_id: String,
@@ -41,9 +34,6 @@ pub trait WaEngine: Send + Sync {
     fn kind(&self) -> &'static str;
     async fn connect(&self) -> Result<(), String>;
     async fn disconnect(&self) -> Result<(), String>;
-    /// Start pairing with a phone number; returns the 8-char pair code when
-    /// the engine can produce one synchronously-ish.
-    async fn pair_code(&self, phone: &str) -> Result<String, String>;
     async fn send_text(&self, to_jid: &str, text: &str) -> Result<String, String>;
     async fn send_media(
         &self,
@@ -71,10 +61,9 @@ pub trait WaEngine: Send + Sync {
     fn is_connected(&self) -> bool;
 }
 
-/// Deterministic demo engine: no WhatsApp account needed. Pairing produces a
-/// clearly-marked demo QR; `simulate_scan` (via the mock REST endpoints)
-/// completes pairing. Sending "ping" earns a mock reply so webhooks,
-/// Chatwoot and the UI can be exercised end to end.
+/// Deterministic demo engine: no WhatsApp account, no network. Connecting
+/// marks the demo account connected; sending "ping" earns a mock reply so
+/// webhooks, Chatwoot and the UI can be exercised end to end.
 pub struct MockEngine {
     account_id: String,
     tx: EventTx,
@@ -90,7 +79,7 @@ impl MockEngine {
         }
     }
 
-    pub async fn simulate_scan(&self) {
+    pub async fn simulate_connect(&self) {
         self.connected.store(true, Ordering::SeqCst);
         let _ = self
             .tx
@@ -118,7 +107,7 @@ impl MockEngine {
         if self.connected.load(Ordering::SeqCst) {
             Ok(())
         } else {
-            Err("account is not connected (mock: POST /mock/scan first)".into())
+            Err("demo account is not connected (mock: POST /mock/connect first)".into())
         }
     }
 }
@@ -130,22 +119,12 @@ impl WaEngine for MockEngine {
     }
 
     async fn connect(&self) -> Result<(), String> {
+        self.connected.store(true, Ordering::SeqCst);
         let _ = self
             .tx
             .send(EngineEvent::Status {
                 account_id: self.account_id.clone(),
-                status: "pairing".into(),
-            })
-            .await;
-        let _ = self
-            .tx
-            .send(EngineEvent::QrCode {
-                account_id: self.account_id.clone(),
-                payload: format!(
-                    "MOCK-DEMO-QR:{}:{}",
-                    self.account_id,
-                    crate::util::random_hex(8)
-                ),
+                status: "connected".into(),
             })
             .await;
         Ok(())
@@ -161,25 +140,6 @@ impl WaEngine for MockEngine {
             })
             .await;
         Ok(())
-    }
-
-    async fn pair_code(&self, _phone: &str) -> Result<String, String> {
-        let code = crate::util::random_hex(4).to_uppercase();
-        let _ = self
-            .tx
-            .send(EngineEvent::Status {
-                account_id: self.account_id.clone(),
-                status: "pairing".into(),
-            })
-            .await;
-        let _ = self
-            .tx
-            .send(EngineEvent::PairCode {
-                account_id: self.account_id.clone(),
-                code: code.clone(),
-            })
-            .await;
-        Ok(code)
     }
 
     async fn send_text(&self, to_jid: &str, text: &str) -> Result<String, String> {

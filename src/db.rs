@@ -96,11 +96,21 @@ pub struct ChatwootConfigRow {
     pub webhook_secret_stored: Option<String>,
 }
 
+#[derive(Serialize, Clone, Debug)]
+pub struct Consent {
+    pub account_id: String,
+    pub chat_jid: String,
+    pub status: String, // opted_in | opted_out
+    pub source: String,
+    pub note: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS accounts(
   id TEXT PRIMARY KEY, name TEXT NOT NULL, phone TEXT,
-  status TEXT NOT NULL DEFAULT 'disconnected', engine TEXT NOT NULL DEFAULT 'mock',
-  qr_payload TEXT, pair_code TEXT,
+  status TEXT NOT NULL DEFAULT 'disconnected', engine TEXT NOT NULL DEFAULT 'cloud',
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS api_keys(
   id TEXT PRIMARY KEY, name TEXT NOT NULL, prefix TEXT NOT NULL, hash TEXT NOT NULL,
@@ -150,6 +160,11 @@ CREATE INDEX IF NOT EXISTS idx_messages_wamid ON messages(account_id, message_id
 CREATE TABLE IF NOT EXISTS idempotency_keys(
   key TEXT PRIMARY KEY, account_id TEXT NOT NULL,
   message_row_id INTEGER NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS consents(
+  account_id TEXT NOT NULL, chat_jid TEXT NOT NULL,
+  status TEXT NOT NULL, source TEXT NOT NULL, note TEXT,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  PRIMARY KEY(account_id, chat_jid));
 ";
 
 impl Db {
@@ -168,6 +183,12 @@ impl Db {
         )
         .map_err(|e| e.to_string())?;
         conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+        // Official-only migration: drop legacy linked-device columns from
+        // databases created by older builds (no-op when absent). Legacy
+        // accounts themselves are kept but refuse to run (see state.rs).
+        for col in ["qr_payload", "pair_code"] {
+            let _ = conn.execute(&format!("ALTER TABLE accounts DROP COLUMN {col}"), []);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -263,6 +284,7 @@ impl Db {
         );
         let _ = conn.execute("DELETE FROM chatwoot_map WHERE account_id=?1", params![id]);
         let _ = conn.execute("DELETE FROM cloud_config WHERE account_id=?1", params![id]);
+        let _ = conn.execute("DELETE FROM consents WHERE account_id=?1", params![id]);
         conn.execute("DELETE FROM accounts WHERE id=?1", params![id])
             .map(|n| n > 0)
             .unwrap_or(false)
@@ -272,33 +294,6 @@ impl Db {
         let _ = self.conn().execute(
             "UPDATE accounts SET status=?2, updated_at=?3 WHERE id=?1",
             params![id, status, crate::util::now_unix()],
-        );
-    }
-
-    pub fn set_account_qr(&self, id: &str, qr: Option<&str>) {
-        let _ = self.conn().execute(
-            "UPDATE accounts SET qr_payload=?2, updated_at=?3 WHERE id=?1",
-            params![id, qr, crate::util::now_unix()],
-        );
-    }
-
-    pub fn get_account_qr(&self, id: &str) -> Option<String> {
-        self.conn()
-            .query_row(
-                "SELECT qr_payload FROM accounts WHERE id=?1",
-                params![id],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .flatten()
-    }
-
-    pub fn set_pair_code(&self, id: &str, code: Option<&str>) {
-        let _ = self.conn().execute(
-            "UPDATE accounts SET pair_code=?2, updated_at=?3 WHERE id=?1",
-            params![id, code, crate::util::now_unix()],
         );
     }
 
@@ -859,6 +854,61 @@ impl Db {
             .optional()
             .ok()
             .flatten()
+    }
+    // ---- consents (opt-in / opt-out) ----
+    pub fn upsert_consent(
+        &self,
+        account_id: &str,
+        chat_jid: &str,
+        status: &str,
+        source: &str,
+        note: Option<&str>,
+    ) -> Consent {
+        let now = crate::util::now_unix();
+        let _ = self.conn().execute(
+            "INSERT INTO consents(account_id,chat_jid,status,source,note,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?6)
+             ON CONFLICT(account_id,chat_jid) DO UPDATE SET status=?3, source=?4, note=?5, updated_at=?6",
+            params![account_id, chat_jid, status, source, note, now],
+        );
+        self.get_consent(account_id, chat_jid).unwrap_or(Consent {
+            account_id: account_id.into(),
+            chat_jid: chat_jid.into(),
+            status: status.into(),
+            source: source.into(),
+            note: note.map(|s| s.to_string()),
+            created_at: now,
+            updated_at: now,
+        })
+    }
+    pub fn get_consent(&self, account_id: &str, chat_jid: &str) -> Option<Consent> {
+        self.conn().query_row(
+            "SELECT account_id,chat_jid,status,source,note,created_at,updated_at FROM consents WHERE account_id=?1 AND chat_jid=?2",
+            params![account_id, chat_jid],
+            |r| Ok(Consent { account_id: r.get(0)?, chat_jid: r.get(1)?, status: r.get(2)?, source: r.get(3)?, note: r.get(4)?, created_at: r.get(5)?, updated_at: r.get(6)? }),
+        ).optional().ok().flatten()
+    }
+    pub fn list_consents(&self, account_id: &str) -> Vec<Consent> {
+        let conn = self.conn();
+        let mut stmt = match conn.prepare(
+            "SELECT account_id,chat_jid,status,source,note,created_at,updated_at FROM consents WHERE account_id=?1 ORDER BY updated_at DESC LIMIT 500") {
+            Ok(s) => s, Err(_) => return vec![],
+        };
+        let out = match stmt.query_map(params![account_id], |r| {
+            Ok(Consent {
+                account_id: r.get(0)?,
+                chat_jid: r.get(1)?,
+                status: r.get(2)?,
+                source: r.get(3)?,
+                note: r.get(4)?,
+                created_at: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        }) {
+            Ok(it) => it.filter_map(|r| r.ok()).collect(),
+            Err(_) => vec![],
+        };
+        out
     }
 }
 

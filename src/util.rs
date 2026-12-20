@@ -115,8 +115,7 @@ pub fn verify_chatwoot_signature(
     )
 }
 
-/// Account ids become directory names, so they are strict slugs. This is the
-/// path-traversal guard for per-account session directories.
+/// Account ids are strict slugs (safe in URLs, logs and file names).
 pub fn valid_account_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64

@@ -115,7 +115,7 @@ pub async fn forward_incoming(state: &AppState, msg: &Message) -> Result<(), Str
         .unwrap_or((None, None, None));
 
     if contact_id.is_none() {
-        // Search first so re-pairing an account does not duplicate contacts.
+        // Search first so reconnecting an account does not duplicate contacts.
         let search_path = format!(
             "/api/v1/accounts/{}/contacts/search?q={}",
             cw.account_id,

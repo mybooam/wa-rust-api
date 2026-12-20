@@ -2,19 +2,12 @@
 name = "wa-rust-api"
 version = "0.1.0"
 edition = "2021"
-description = "Memory-efficient WhatsApp REST API in full Rust: multi-account, webhooks, Chatwoot, MCP, voice-call signaling, embedded UI"
+description = "Third-party platform for the official WhatsApp Business Platform (Cloud API) in full Rust: multi-account, webhooks, Chatwoot, MCP, embedded UI. Not affiliated with Meta or WhatsApp."
 license = "MIT"
 repository = "https://github.com/mybooam/wa-rust-api"
 
 [features]
 default = []
-# Real WhatsApp adapter on top of the whatsapp-rust crate (QR + pair-code
-# pairing, send/receive text). Off by default so the mock/demo build stays
-# small and CI needs no WhatsApp account.
-whatsapp = ["dep:whatsapp-rust"]
-# Pass-through: enables whatsapp-rust's VoIP media stack (MLow/Opus).
-# Call *signaling* works without it; the browser media plane is future work.
-whatsapp-voip = ["whatsapp", "whatsapp-rust/voip"]
 # Optional allocator. mimalloc usually lowers RSS fragmentation under churn
 # but adds compile time and a C dependency; the system allocator is fine for
 # the default build. Enable with --features mimalloc.
@@ -34,11 +27,9 @@ hmac = "0.12"
 subtle = "2"
 rand = "0.9"
 argon2 = "0.5"
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 aes-gcm = "0.10"
 base64 = "0.22"
 url = "2"
-whatsapp-rust = { version = "0.9", optional = true }
 mimalloc = { version = "0.1", optional = true, default-features = false }
 
 

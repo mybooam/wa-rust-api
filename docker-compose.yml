@@ -3,8 +3,7 @@
 # Usage:
 #   cp .env.example .env   # then edit .env (set WA_ADMIN_PASSWORD_HASH etc.)
 #   docker compose up --build
-#   # Real WhatsApp adapter: FEATURES=whatsapp docker compose up --build
-#   #   (and set WA_ENGINE=whatsapp in .env)
+#   # Official Cloud API is the default engine (WA_ENGINE=cloud in .env).
 #
 # The host port is bound to loopback only. Put a TLS-terminating reverse
 # proxy (Caddy, nginx, Traefik, Cloudflare Tunnel, ...) in front before
@@ -15,7 +14,7 @@ services:
     build:
       context: .
       args:
-        # Empty = mock engine. Set FEATURES=whatsapp for the real adapter.
+        # Optional features only (e.g. mimalloc); official engine always included.
         FEATURES: "${FEATURES:-}"
     image: wa-rust-api:local
     container_name: wa-rust-api

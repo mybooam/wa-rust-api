@@ -3,7 +3,6 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineKind {
     Mock,
-    WhatsApp,
     Cloud,
 }
 
@@ -41,6 +40,13 @@ pub struct Config {
     pub cloud_allow_custom_base: bool,
     pub cloud_enforce_window: bool,
     pub cloud_retry_base_ms: u64,
+    /// Require recorded opt-in before business-initiated template sends.
+    pub require_opt_in: bool,
+    /// Embedded Signup (Tech Provider onboarding). App/config IDs are
+    /// public identifiers shown to the browser; the app secret never is.
+    pub meta_app_id: Option<String>,
+    pub meta_config_id: Option<String>,
+    pub meta_app_secret: Option<String>,
 }
 
 fn env(name: &str) -> Option<String> {
@@ -55,10 +61,12 @@ fn env_bool(name: &str, default: bool) -> bool {
 
 impl Config {
     pub fn from_env() -> Self {
+        // Official-only: the default engine is the Cloud API. `mock` is a
+        // clearly-labelled demo that never talks to WhatsApp. Any other
+        // value (including legacy unofficial values) falls back to cloud.
         let engine = match env("WA_ENGINE").as_deref() {
-            Some("whatsapp") => EngineKind::WhatsApp,
-            Some("cloud") => EngineKind::Cloud,
-            _ => EngineKind::Mock,
+            Some("mock") => EngineKind::Mock,
+            _ => EngineKind::Cloud,
         };
         let encryption_key = env("WA_ENCRYPTION_KEY").and_then(|v| {
             let bytes = crate::util::hex_decode(v.trim())?;
@@ -111,16 +119,15 @@ impl Config {
             cloud_retry_base_ms: env("WA_CLOUD_RETRY_BASE_MS")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(500),
+            require_opt_in: env_bool("WA_REQUIRE_OPT_IN", true),
+            meta_app_id: env("WA_META_APP_ID"),
+            meta_config_id: env("WA_META_CONFIG_ID"),
+            meta_app_secret: env("WA_META_APP_SECRET"),
         }
     }
 
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("wa-rust-api.db")
-    }
-
-    pub fn account_dir(&self, account_id: &str) -> PathBuf {
-        // account_id is a validated slug, so this cannot escape data_dir.
-        self.data_dir.join("accounts").join(account_id)
     }
 }
 

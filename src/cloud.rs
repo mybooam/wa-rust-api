@@ -1,6 +1,6 @@
 //! Official WhatsApp Cloud API engine (Meta Graph API) + Meta webhook
-//! ingestion. This is the compliant counterpart to the unofficial
-//! `whatsapp` engine: no QR pairing, credentials are a phone_number_id +
+//! ingestion. This is the only real engine in this project: credentials
+//! are a phone_number_id +
 //! access token per account (stored AES-256-GCM encrypted, see
 //! `cloud_config`), free-form messages obey the 24-hour customer service
 //! window, and templates start conversations.
@@ -202,7 +202,7 @@ impl WaEngine for CloudEngine {
     }
 
     async fn connect(&self) -> Result<(), String> {
-        // No pairing: "connected" means credentials are present and the
+        // "Connected" means credentials are present and the
         // Graph base passes the SSRF guard. Webhooks arrive independently.
         let _ = self.resolve()?;
         validate_graph_base(&self.cfg)?;
@@ -227,14 +227,6 @@ impl WaEngine for CloudEngine {
             })
             .await;
         Ok(())
-    }
-
-    async fn pair_code(&self, _phone: &str) -> Result<String, String> {
-        Err(
-            "official Cloud API accounts do not pair by QR/code; configure \
-             phone_number_id + access token via PUT /api/v1/accounts/{id}/cloud"
-                .into(),
-        )
     }
 
     async fn send_text(&self, to_jid: &str, text: &str) -> Result<String, String> {
@@ -739,6 +731,184 @@ fn handle_meta_call(state: &Arc<AppState>, account_id: &str, c: &serde_json::Val
             "peer_jid": peer_jid, "direction": "incoming", "engine": "cloud",
         }),
     );
+}
+
+// ---------------------------------------------------------------------------
+// Embedded Signup (Tech Provider onboarding of a customer's own WABA).
+// Server steps per Meta's Tech Provider flow: exchange the short-lived
+// code for a customer-scoped business token, subscribe this app to the
+// customer's Messaging account webhooks, optionally register the number.
+// NOT yet proven against real Meta credentials (mock-Graph tested only).
+// ---------------------------------------------------------------------------
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+async fn graph_call(
+    cfg: &Config,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    validate_graph_base(cfg)?;
+    let url = format!(
+        "{}/{}{}",
+        cfg.cloud_graph_base, cfg.cloud_graph_version, path
+    );
+    let mut headers = vec![("content-type".into(), "application/json".into())];
+    if let Some(token) = bearer {
+        headers.push(("authorization".into(), format!("Bearer {token}")));
+    }
+    let payload = body.map(|b| serde_json::to_vec(&b).unwrap_or_default());
+    let resp = crate::http_client::guarded_request(
+        method,
+        &url,
+        &headers,
+        payload,
+        cfg.cloud_allow_custom_base,
+        Duration::from_secs(20),
+        1024 * 1024,
+    )
+    .await
+    .map_err(|e| format!("meta_error: network: {e}"))?;
+    if (200..300).contains(&resp.status) {
+        if resp.body.is_empty() {
+            return Ok(serde_json::json!({}));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|_| "meta_error: unparseable Graph response".to_string())
+    } else {
+        Err(format_meta_error(
+            resp.status,
+            &resp.body,
+            bearer.unwrap_or(""),
+        ))
+    }
+}
+
+pub struct EmbeddedSignupInput {
+    pub account_id: String,
+    pub code: String,
+    pub waba_id: String,
+    pub phone_number_id: String,
+    pub pin: Option<String>,
+    pub verify_token: Option<String>,
+}
+
+/// Complete Embedded Signup for an existing local account. Stores the
+/// customer token + app secret + verify token AES-256-GCM encrypted and
+/// returns a masked summary (verify_token is returned once, to the admin
+/// caller only, so it can be pasted into Meta's webhook configuration).
+pub async fn embedded_signup_complete(
+    state: &Arc<AppState>,
+    input: EmbeddedSignupInput,
+) -> Result<serde_json::Value, String> {
+    let app_id = state
+        .cfg
+        .meta_app_id
+        .clone()
+        .ok_or("WA_META_APP_ID is not configured (Embedded Signup disabled)")?;
+    let app_secret = state
+        .cfg
+        .meta_app_secret
+        .clone()
+        .ok_or("WA_META_APP_SECRET is not configured (Embedded Signup disabled)")?;
+    if state.cfg.meta_config_id.is_none() {
+        return Err("WA_META_CONFIG_ID is not configured (Embedded Signup disabled)".into());
+    }
+    // 1. Exchange code -> customer-scoped business token.
+    let exchange_path = format!(
+        "/oauth/access_token?client_id={}&client_secret={}&code={}",
+        percent_encode(&app_id),
+        percent_encode(&app_secret),
+        percent_encode(&input.code)
+    );
+    let token_json = graph_call(&state.cfg, "GET", &exchange_path, None, None).await?;
+    let access_token = token_json
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .ok_or("meta_error: token exchange returned no access_token")?
+        .to_string();
+    // 2. Subscribe this app to the customer's Messaging account webhooks.
+    graph_call(
+        &state.cfg,
+        "POST",
+        &format!("/{}/subscribed_apps", input.waba_id),
+        Some(&access_token),
+        Some(serde_json::json!({})),
+    )
+    .await?;
+    // 3. Optionally register the number for Cloud API (skip for
+    //    coexistence numbers, which are already registered).
+    let mut registered = false;
+    if let Some(pin) = &input.pin {
+        graph_call(
+            &state.cfg,
+            "POST",
+            &format!("/{}/register", input.phone_number_id),
+            Some(&access_token),
+            Some(serde_json::json!({
+                "messaging_product": "whatsapp",
+                "pin": pin,
+            })),
+        )
+        .await?;
+        registered = true;
+    }
+    let verify_token = input
+        .verify_token
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| format!("wa-verify-{}", crate::util::random_hex(12)));
+    let now = crate::util::now_unix();
+    let existing = state.db.get_cloud_config(&input.account_id);
+    let row = CloudConfigRow {
+        account_id: input.account_id.clone(),
+        phone_number_id: input.phone_number_id.clone(),
+        waba_id: Some(input.waba_id.clone()),
+        access_token_stored: crate::config::encrypt_secret_strict(&state.cfg, &access_token)?,
+        app_secret_stored: Some(crate::config::encrypt_secret_strict(
+            &state.cfg,
+            &app_secret,
+        )?),
+        verify_token_stored: Some(crate::config::encrypt_secret_strict(
+            &state.cfg,
+            &verify_token,
+        )?),
+        created_at: existing.map(|r| r.created_at).unwrap_or(now),
+        updated_at: now,
+    };
+    state.db.upsert_cloud_config(&row)?;
+    state.db.set_account_engine(&input.account_id, "cloud");
+    state.db.set_account_status(&input.account_id, "connected");
+    state.drop_engine(&input.account_id);
+    state.db.audit(
+        "embedded-signup",
+        "cloud.embedded_signup",
+        Some(&input.account_id),
+    );
+    Ok(serde_json::json!({
+        "account_id": input.account_id,
+        "engine": "cloud",
+        "official": true,
+        "phone_number_id": input.phone_number_id,
+        "waba_id": input.waba_id,
+        "subscribed": true,
+        "registered": registered,
+        "webhook_url_path": "/webhooks/meta",
+        "verify_token": verify_token,
+        "note": "Set the Meta webhook callback to <your-https-origin>/webhooks/meta with this verify token; subscribe fields: messages, calls.",
+    }))
 }
 
 #[cfg(test)]

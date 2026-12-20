@@ -107,6 +107,8 @@ impl ApiError {
     fn engine(msg: String, req_id: &str) -> Self {
         if let Some(rest) = msg.strip_prefix("window_closed:") {
             Self::new(StatusCode::CONFLICT, "window_closed", rest.trim(), req_id)
+        } else if let Some(rest) = msg.strip_prefix("opt_in_required:") {
+            Self::new(StatusCode::CONFLICT, "opt_in_required", rest.trim(), req_id)
         } else {
             Self::unprocessable(msg, req_id)
         }
@@ -151,8 +153,11 @@ async fn security_headers(req: Request, next: Next) -> Response {
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
-             connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            "default-src 'self'; script-src 'self' https://connect.facebook.net; \
+             style-src 'self'; img-src 'self' data:; \
+             connect-src 'self' https://graph.facebook.com https://www.facebook.com; \
+             frame-src https://www.facebook.com https://web.facebook.com; \
+             frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
         ),
     );
     h.insert(
@@ -345,9 +350,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/accounts/{id}", get(get_account).delete(delete_account))
         .route("/accounts/{id}/connect", post(connect_account))
         .route("/accounts/{id}/disconnect", post(disconnect_account))
-        .route("/accounts/{id}/qr", get(account_qr))
-        .route("/accounts/{id}/pair-code", post(pair_code))
-        .route("/accounts/{id}/mock/scan", post(mock_scan))
+        .route("/accounts/{id}/mock/connect", post(mock_connect))
+        .route(
+            "/accounts/{id}/consents",
+            get(list_consents).post(record_consent),
+        )
+        .route("/embedded-signup/config", get(embedded_signup_config))
+        .route("/embedded-signup/complete", post(embedded_signup_complete))
         .route("/accounts/{id}/mock/incoming", post(mock_incoming))
         .route("/accounts/{id}/messages", post(send_message))
         .route("/accounts/{id}/messages/template", post(send_template))
@@ -607,8 +616,8 @@ struct CreateAccount {
     id: Option<String>,
     name: String,
     phone: Option<String>,
-    /// mock | whatsapp | cloud (default: WA_ENGINE). Per-account, so
-    /// official and unofficial accounts can coexist.
+    /// cloud (official, default) | mock (demo, never talks to WhatsApp).
+    /// Per-account, so demo and official accounts can coexist.
     engine: Option<String>,
 }
 
@@ -643,10 +652,10 @@ async fn create_account(
     }
     let engine = match body.engine.as_deref() {
         None => state.engine_kind_str().to_string(),
-        Some(e @ ("mock" | "whatsapp" | "cloud")) => e.to_string(),
+        Some(e @ ("mock" | "cloud")) => e.to_string(),
         Some(_) => {
             return Err(ApiError::bad(
-                "engine must be mock|whatsapp|cloud",
+                "engine must be cloud|mock (official-only; no linked-device engine)",
                 &ctx.req_id,
             ))
         }
@@ -717,11 +726,6 @@ async fn delete_account(
     if !state.db.delete_account(&id) {
         return Err(ApiError::not_found("account not found", &ctx.req_id));
     }
-    // Session files are credentials: remove them with the account.
-    let dir = state.cfg.account_dir(&id);
-    if dir.exists() {
-        let _ = std::fs::remove_dir_all(&dir);
-    }
     state.db.audit(&ctx.auth.actor, "account.delete", Some(&id));
     Ok(Json(serde_json::json!({"ok": true})))
 }
@@ -750,7 +754,7 @@ async fn connect_account(
     state
         .db
         .audit(&ctx.auth.actor, "account.connect", Some(&id));
-    // Give the engine a moment to emit QR/status before responding.
+    // Give the engine a moment to emit its status before responding.
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     let account = must_account(&state, &ctx, &id)?;
     Ok(Json(serde_json::to_value(account).unwrap()))
@@ -775,86 +779,40 @@ async fn disconnect_account(
     Ok(Json(serde_json::to_value(account).unwrap()))
 }
 
-async fn account_qr(
-    State(state): State<Arc<AppState>>,
-    ctx: Ctx,
-    Path(id): Path<String>,
-) -> ApiResult<Json<serde_json::Value>> {
-    require(&ctx, Scope::Read)?;
-    let account = must_account(&state, &ctx, &id)?;
-    let payload = state.db.get_account_qr(&id);
-    let svg = payload.as_ref().and_then(|p| {
-        qrcode::QrCode::new(p.as_bytes()).ok().map(|code| {
-            code.render::<qrcode::render::svg::Color>()
-                .min_dimensions(240, 240)
-                .build()
-        })
-    });
-    Ok(Json(serde_json::json!({
-        "account_id": id,
-        "status": account.status,
-        "qr_payload": payload,
-        "qr_svg": svg,
-        "demo": account.engine == "mock",
-        "engine": account.engine,
-    })))
-}
-
-#[derive(Deserialize)]
-struct PairCodeBody {
-    phone: String,
-}
-
-async fn pair_code(
-    State(state): State<Arc<AppState>>,
-    ctx: Ctx,
-    Path(id): Path<String>,
-    Json(body): Json<PairCodeBody>,
-) -> ApiResult<Json<serde_json::Value>> {
-    require(&ctx, Scope::Write)?;
-    must_account(&state, &ctx, &id)?;
-    let digits: String = body.phone.chars().filter(|c| c.is_ascii_digit()).collect();
-    if !(7..=15).contains(&digits.len()) || digits.starts_with('0') {
+/// Demo endpoints: only for mock accounts; creates the demo engine on
+/// first use so "Simulate connect" works without a prior Connect click.
+fn demo_engine(
+    state: &Arc<AppState>,
+    ctx: &Ctx,
+    id: &str,
+) -> Result<Arc<crate::engine::MockEngine>, ApiError> {
+    let account = must_account(state, ctx, id)?;
+    if account.engine != "mock" {
         return Err(ApiError::bad(
-            "phone must be international format without leading 0",
+            "demo endpoints are only available for mock (demo) accounts",
             &ctx.req_id,
         ));
     }
-    let engine = state
-        .get_or_create_engine(&id)
-        .map_err(|e| ApiError::unprocessable(e, &ctx.req_id))?;
-    let code = engine
-        .pair_code(&digits)
-        .await
+    state
+        .get_or_create_engine(id)
         .map_err(|e| ApiError::unprocessable(e, &ctx.req_id))?;
     state
-        .db
-        .audit(&ctx.auth.actor, "account.pair_code", Some(&id));
-    Ok(Json(
-        serde_json::json!({"account_id": id, "pair_code": code}),
-    ))
+        .mocks
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(id)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found("demo engine unavailable", &ctx.req_id))
 }
 
-async fn mock_scan(
+async fn mock_connect(
     State(state): State<Arc<AppState>>,
     ctx: Ctx,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require(&ctx, Scope::Write)?;
-    must_account(&state, &ctx, &id)?;
-    let mock = state
-        .mocks
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&id)
-        .cloned();
-    let Some(mock) = mock else {
-        return Err(ApiError::not_found(
-            "mock endpoints are only available in mock engine mode after connect",
-            &ctx.req_id,
-        ));
-    };
-    mock.simulate_scan().await;
+    let mock = demo_engine(&state, &ctx, &id)?;
+    mock.simulate_connect().await;
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let account = must_account(&state, &ctx, &id)?;
     Ok(Json(serde_json::to_value(account).unwrap()))
@@ -876,18 +834,7 @@ async fn mock_incoming(
     must_account(&state, &ctx, &id)?;
     let from = crate::util::normalize_jid(&body.from)
         .ok_or_else(|| ApiError::bad("invalid from number/JID", &ctx.req_id))?;
-    let mock = state
-        .mocks
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&id)
-        .cloned();
-    let Some(mock) = mock else {
-        return Err(ApiError::not_found(
-            "mock endpoints are only available in mock engine mode after connect",
-            &ctx.req_id,
-        ));
-    };
+    let mock = demo_engine(&state, &ctx, &id)?;
     mock.simulate_incoming(&from, &body.text).await;
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     Ok(Json(serde_json::json!({"ok": true})))
@@ -1234,6 +1181,153 @@ async fn meta_webhook_post(
         Json(json),
     )
         .into_response()
+}
+
+// ---------- consents (opt-in / opt-out) + Embedded Signup ----------
+
+async fn list_consents(
+    State(state): State<Arc<AppState>>,
+    ctx: Ctx,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require(&ctx, Scope::Read)?;
+    must_account(&state, &ctx, &id)?;
+    Ok(Json(
+        serde_json::to_value(state.db.list_consents(&id)).unwrap(),
+    ))
+}
+
+#[derive(Deserialize)]
+struct RecordConsent {
+    to: String,
+    /// opted_in | opted_out
+    status: String,
+    source: Option<String>,
+    note: Option<String>,
+}
+
+async fn record_consent(
+    State(state): State<Arc<AppState>>,
+    ctx: Ctx,
+    Path(id): Path<String>,
+    Json(body): Json<RecordConsent>,
+) -> ApiResult<Response> {
+    require(&ctx, Scope::Write)?;
+    must_account(&state, &ctx, &id)?;
+    if !matches!(body.status.as_str(), "opted_in" | "opted_out") {
+        return Err(ApiError::bad(
+            "status must be opted_in|opted_out",
+            &ctx.req_id,
+        ));
+    }
+    let to = crate::util::normalize_jid(&body.to)
+        .ok_or_else(|| ApiError::bad("invalid recipient number/JID", &ctx.req_id))?;
+    let source = body
+        .source
+        .filter(|s| !s.trim().is_empty() && s.len() <= 64)
+        .unwrap_or_else(|| "manual".into());
+    if body.note.as_ref().map(|n| n.len()).unwrap_or(0) > 500 {
+        return Err(ApiError::bad("note max 500 chars", &ctx.req_id));
+    }
+    let consent = state
+        .db
+        .upsert_consent(&id, &to, &body.status, &source, body.note.as_deref());
+    state.db.audit(
+        &ctx.auth.actor,
+        if body.status == "opted_in" {
+            "contact.opt_in"
+        } else {
+            "contact.opt_out"
+        },
+        Some(&id),
+    );
+    state.dispatch_event(
+        if body.status == "opted_in" {
+            "contact.opt_in"
+        } else {
+            "contact.opt_out"
+        },
+        Some(&id),
+        serde_json::to_value(&consent).unwrap_or_default(),
+    );
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(consent).unwrap()),
+    )
+        .into_response())
+}
+
+async fn embedded_signup_config(
+    State(state): State<Arc<AppState>>,
+    ctx: Ctx,
+) -> ApiResult<Json<serde_json::Value>> {
+    require(&ctx, Scope::Read)?;
+    let enabled = state.cfg.meta_app_id.is_some()
+        && state.cfg.meta_config_id.is_some()
+        && state.cfg.meta_app_secret.is_some();
+    Ok(Json(serde_json::json!({
+        "enabled": enabled,
+        "app_id": state.cfg.meta_app_id,
+        "config_id": state.cfg.meta_config_id,
+        "graph_version": state.cfg.cloud_graph_version,
+        "note": if enabled {
+            "Embedded Signup is configured. Serving other businesses also requires Meta Tech Provider status (business verification + App Review)."
+        } else {
+            "Set WA_META_APP_ID, WA_META_CONFIG_ID and WA_META_APP_SECRET to enable Embedded Signup."
+        },
+    })))
+}
+
+#[derive(Deserialize)]
+struct EmbeddedSignupComplete {
+    account_id: String,
+    code: String,
+    waba_id: String,
+    phone_number_id: String,
+    pin: Option<String>,
+    verify_token: Option<String>,
+}
+
+async fn embedded_signup_complete(
+    State(state): State<Arc<AppState>>,
+    ctx: Ctx,
+    Json(body): Json<EmbeddedSignupComplete>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require(&ctx, Scope::Admin)?;
+    must_account(&state, &ctx, &body.account_id)?;
+    for (label, value) in [
+        ("waba_id", &body.waba_id),
+        ("phone_number_id", &body.phone_number_id),
+    ] {
+        if value.is_empty() || value.len() > 32 || !value.chars().all(|c| c.is_ascii_digit()) {
+            return Err(ApiError::bad(
+                &format!("{label} must be the numeric Meta ID"),
+                &ctx.req_id,
+            ));
+        }
+    }
+    if body.code.trim().is_empty() || body.code.len() > 1024 {
+        return Err(ApiError::bad("code is required", &ctx.req_id));
+    }
+    if let Some(pin) = &body.pin {
+        if pin.len() != 6 || !pin.chars().all(|c| c.is_ascii_digit()) {
+            return Err(ApiError::bad("pin must be 6 digits", &ctx.req_id));
+        }
+    }
+    let out = crate::cloud::embedded_signup_complete(
+        &state,
+        crate::cloud::EmbeddedSignupInput {
+            account_id: body.account_id,
+            code: body.code,
+            waba_id: body.waba_id,
+            phone_number_id: body.phone_number_id,
+            pin: body.pin,
+            verify_token: body.verify_token,
+        },
+    )
+    .await
+    .map_err(|e| ApiError::engine(e, &ctx.req_id))?;
+    Ok(Json(out))
 }
 
 async fn list_chats(
@@ -1657,10 +1751,8 @@ async fn put_chatwoot_config(
 }
 
 /// Inbound Chatwoot webhook (agent replies). Public route, HMAC-verified
-/// when a secret is configured; without a secret it refuses to act in
-/// whatsapp mode and only accepts in mock mode with an audit warning —
-/// actually no: fail closed always. Configure WA_CHATWOOT_WEBHOOK_SECRET
-/// or a per-account secret.
+/// when a secret is configured; without a secret it fails closed always.
+/// Configure WA_CHATWOOT_WEBHOOK_SECRET or a per-account secret.
 async fn chatwoot_webhook(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,

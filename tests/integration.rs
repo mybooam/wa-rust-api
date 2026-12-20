@@ -43,6 +43,7 @@ async fn start_server(extra_env: &[(&str, &str)]) -> Server {
         .env("WA_CHATWOOT_ALLOW_PRIVATE", "true")
         .env("WA_WEBHOOK_RETRY_BASE_MS", "50")
         .env("WA_RATE_LIMIT_PER_MIN", "10000")
+        .env("WA_ENGINE", "mock")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     for (k, v) in extra_env {
@@ -96,7 +97,7 @@ async fn connected_account(server: &Server, id: &str) {
         server,
         "POST",
         "/api/v1/accounts",
-        Some(serde_json::json!({"id": id, "name": "Test"})),
+        Some(serde_json::json!({"id": id, "name": "Test", "engine": "mock"})),
     )
     .await;
     assert_eq!(status, 201);
@@ -108,23 +109,16 @@ async fn connected_account(server: &Server, id: &str) {
     )
     .await;
     assert_eq!(status, 200);
-    let (status, qr) = api(server, "GET", &format!("/api/v1/accounts/{id}/qr"), None).await;
-    assert_eq!(status, 200);
-    assert_eq!(qr["demo"], true);
-    assert!(qr["qr_payload"]
-        .as_str()
-        .unwrap()
-        .starts_with("MOCK-DEMO-QR"));
-    assert!(qr["qr_svg"].as_str().unwrap().contains("<svg"));
     let (status, account) = api(
         server,
         "POST",
-        &format!("/api/v1/accounts/{id}/mock/scan"),
+        &format!("/api/v1/accounts/{id}/mock/connect"),
         Some(serde_json::json!({})),
     )
     .await;
     assert_eq!(status, 200);
     assert_eq!(account["status"], "connected");
+    assert_eq!(account["engine"], "mock");
 }
 
 #[tokio::test]
@@ -153,6 +147,26 @@ async fn auth_required_and_account_message_flow() {
         .contains("default-src 'self'"));
 
     connected_account(&server, "sales").await;
+
+    // Official-only: legacy linked-device engine and routes are gone.
+    let (status, err) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts",
+        Some(serde_json::json!({"id": "legacy", "name": "Legacy", "engine": "whatsapp"})),
+    )
+    .await;
+    assert_eq!(status, 400, "{err}");
+    let (status, _) = api(&server, "GET", "/api/v1/accounts/sales/qr", None).await;
+    assert_eq!(status, 404);
+    let (status, _) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/sales/pair-code",
+        Some(serde_json::json!({"phone": "6281234567890"})),
+    )
+    .await;
+    assert_eq!(status, 404);
 
     // Send ping -> mock reply arrives.
     let (status, msg) = api(
@@ -538,6 +552,10 @@ async fn cloud_engine_official_flow() {
     let gc = graph_calls.clone();
     let fail500_seen = Arc::new(Mutex::new(0u32));
     let fs = fail500_seen.clone();
+    let embedded_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let ec1 = embedded_calls.clone();
+    let ec2 = embedded_calls.clone();
+    let ec3 = embedded_calls.clone();
     let app = axum::Router::new().route(
         "/v27.0/{phone_number_id}/messages",
         axum::routing::post(
@@ -592,6 +610,58 @@ async fn cloud_engine_official_flow() {
             },
         ),
     );
+    let app = app
+        .route(
+            "/v27.0/oauth/access_token",
+            axum::routing::get(move |uri: axum::http::Uri| {
+                let ec = ec1.clone();
+                async move {
+                    ec.lock().unwrap().push(format!(
+                        "GET oauth/access_token?{}",
+                        uri.query().unwrap_or("")
+                    ));
+                    axum::Json(serde_json::json!({
+                        "access_token": "BISU-TOKEN-9999", "token_type": "bearer"
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v27.0/{waba_id}/subscribed_apps",
+            axum::routing::post(
+                move |axum::extract::Path(waba_id): axum::extract::Path<String>,
+                      headers: axum::http::HeaderMap| {
+                    let ec = ec2.clone();
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        ec.lock()
+                            .unwrap()
+                            .push(format!("POST {waba_id}/subscribed_apps {auth}"));
+                        axum::Json(serde_json::json!({"success": true}))
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v27.0/{phone_number_id}/register",
+            axum::routing::post(
+                move |axum::extract::Path(pn): axum::extract::Path<String>,
+                      body: axum::body::Bytes| {
+                    let ec = ec3.clone();
+                    async move {
+                        ec.lock().unwrap().push(format!(
+                            "POST {pn}/register {}",
+                            String::from_utf8_lossy(&body)
+                        ));
+                        axum::Json(serde_json::json!({"success": true}))
+                    }
+                },
+            ),
+        );
     let graph_port = free_port();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", graph_port))
         .await
@@ -611,6 +681,9 @@ async fn cloud_engine_official_flow() {
         ),
         ("WA_CLOUD_ALLOW_CUSTOM_BASE", "true"),
         ("WA_CLOUD_RETRY_BASE_MS", "10"),
+        ("WA_META_APP_ID", "1234567890"),
+        ("WA_META_CONFIG_ID", "9876543210"),
+        ("WA_META_APP_SECRET", "meta-app-secret"),
     ])
     .await;
 
@@ -678,6 +751,36 @@ async fn cloud_engine_official_flow() {
     assert_eq!(status, 409, "{err}");
     assert_eq!(err["error"]["code"], "window_closed");
     assert_eq!(graph_calls.lock().unwrap().len(), 0);
+
+    // Business-initiated template without recorded opt-in: 409, no Graph call.
+    let (status, err) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/official/messages/template",
+        Some(serde_json::json!({
+            "to": "6281234567890", "name": "hello_world", "language": "en_US"
+        })),
+    )
+    .await;
+    assert_eq!(status, 409, "{err}");
+    assert_eq!(err["error"]["code"], "opt_in_required");
+    assert_eq!(graph_calls.lock().unwrap().len(), 0);
+    // Record opt-in with source + evidence note, then list it back.
+    let (status, consent) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/official/consents",
+        Some(serde_json::json!({
+            "to": "+6281234567890", "status": "opted_in",
+            "source": "website_form", "note": "checkout checkbox"
+        })),
+    )
+    .await;
+    assert_eq!(status, 201, "{consent}");
+    assert_eq!(consent["status"], "opted_in");
+    assert_eq!(consent["source"], "website_form");
+    let (_, consents) = api(&server, "GET", "/api/v1/accounts/official/consents", None).await;
+    assert_eq!(consents.as_array().unwrap().len(), 1);
 
     // Template works outside the window; idempotency prevents double-send.
     let send_template = |key: &str| {
@@ -965,6 +1068,120 @@ async fn cloud_engine_official_flow() {
     let (_, chats2) = api(&server, "GET", "/api/v1/accounts/official2/chats", None).await;
     assert_eq!(chats2.as_array().unwrap().len(), 1);
     assert_eq!(chats2[0]["last_body"], "untuk akun dua");
+    // User-initiated inbound records implicit opt-in automatically.
+    let (_, consents2) = api(&server, "GET", "/api/v1/accounts/official2/consents", None).await;
+    assert_eq!(consents2[0]["status"], "opted_in");
+    assert_eq!(consents2[0]["source"], "inbound_message");
+
+    // STOP keyword opts out immediately; further templates are blocked.
+    let payload = serde_json::json!({
+        "object": "whatsapp_business_account",
+        "entry": [{"id": "444555666", "changes": [{
+            "field": "messages",
+            "value": {
+                "metadata": {"phone_number_id": "111222333"},
+                "messages": [{
+                    "from": "6281234567890", "id": "wamid.stop1",
+                    "timestamp": now.to_string(), "type": "text",
+                    "text": {"body": "BERHENTI"}
+                }]
+            }
+        }]}]
+    });
+    let body = serde_json::to_vec(&payload).unwrap();
+    let (status, _) = post_meta(sign(b"app-secret-xyz", &body), body).await;
+    assert_eq!(status, 200);
+    let (_, consents) = api(&server, "GET", "/api/v1/accounts/official/consents", None).await;
+    assert_eq!(consents[0]["status"], "opted_out");
+    assert_eq!(consents[0]["source"], "inbound_keyword");
+    let (status, err) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts/official/messages/template",
+        Some(serde_json::json!({
+            "to": "6281234567890", "name": "hello_world", "language": "en_US"
+        })),
+    )
+    .await;
+    assert_eq!(status, 409, "{err}");
+    assert_eq!(err["error"]["code"], "opt_in_required");
+
+    // A later ordinary inbound does NOT silently reverse an explicit opt-out.
+    let payload = serde_json::json!({
+        "object": "whatsapp_business_account",
+        "entry": [{"id": "444555666", "changes": [{
+            "field": "messages",
+            "value": {
+                "metadata": {"phone_number_id": "111222333"},
+                "messages": [{
+                    "from": "6281234567890", "id": "wamid.afterstop",
+                    "timestamp": now.to_string(), "type": "text",
+                    "text": {"body": "halo lagi"}
+                }]
+            }
+        }]}]
+    });
+    let body = serde_json::to_vec(&payload).unwrap();
+    let (status, _) = post_meta(sign(b"app-secret-xyz", &body), body).await;
+    assert_eq!(status, 200);
+    let (_, consents) = api(&server, "GET", "/api/v1/accounts/official/consents", None).await;
+    assert_eq!(consents[0]["status"], "opted_out");
+
+    // Embedded Signup completion against the mock Graph API: code exchange,
+    // webhook subscription and number registration, config stored masked.
+    let (status, cfg) = api(&server, "GET", "/api/v1/embedded-signup/config", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(cfg["enabled"], true);
+    assert_eq!(cfg["app_id"], "1234567890");
+    assert!(!cfg.to_string().contains("meta-app-secret"));
+    let (status, _) = api(
+        &server,
+        "POST",
+        "/api/v1/accounts",
+        Some(serde_json::json!({"id": "embedded", "name": "Embedded", "engine": "cloud"})),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let (status, done) = api(
+        &server,
+        "POST",
+        "/api/v1/embedded-signup/complete",
+        Some(serde_json::json!({
+            "account_id": "embedded", "code": "auth-code-1",
+            "waba_id": "555666777", "phone_number_id": "222333444",
+            "pin": "123456"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{done}");
+    assert_eq!(done["subscribed"], true);
+    assert_eq!(done["registered"], true);
+    assert!(done["verify_token"]
+        .as_str()
+        .unwrap()
+        .starts_with("wa-verify-"));
+    assert!(!done.to_string().contains("BISU-TOKEN"));
+    {
+        let calls = embedded_calls.lock().unwrap();
+        assert!(
+            calls.iter().any(|c| c.contains("oauth/access_token")),
+            "{calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.contains("555666777/subscribed_apps")),
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c.contains("222333444/register")),
+            "{calls:?}"
+        );
+    }
+    let (status, view) = api(&server, "GET", "/api/v1/accounts/embedded/cloud", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(view["phone_number_id"], "222333444");
+    assert!(!view.to_string().contains("BISU-TOKEN"));
 
     // Audit log never contains the access token.
     let (_, audit) = api(&server, "GET", "/api/v1/audit?limit=100", None).await;

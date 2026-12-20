@@ -8,9 +8,8 @@
 //! Safety: read-only by default. `send_message`, `start_call` and
 //! `end_call` refuse to run unless WA_MCP_ALLOW_SEND=true. Every tool call
 //! is audit-logged. When WA_MCP_API_URL + WA_MCP_API_KEY are set, tools
-//! proxy to a running server (recommended: one process owns the WhatsApp
-//! sessions); otherwise they operate on the local SQLite store with the
-//! mock engine.
+//! proxy to a running server (recommended: one process owns the official
+//! Cloud API accounts); otherwise they operate on the local SQLite store.
 
 use crate::state::AppState;
 use std::io::{BufRead, Write};
