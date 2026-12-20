@@ -1,4 +1,12 @@
-# wa-rust-api — third-party platform for the official WhatsApp Business Platform (Cloud API)
+# wa-rust-api
+
+**Third-party platform for the official WhatsApp Business Platform (Cloud API) — in full Rust.**
+
+[![CI](https://github.com/mybooam/wa-rust-api/actions/workflows/ci.yml/badge.svg)](https://github.com/mybooam/wa-rust-api/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
+[![Binary](https://img.shields.io/badge/binary-~6.4%20MiB-success.svg)](#why-rust-why-one-binary)
+[![Idle RAM](https://img.shields.io/badge/idle%20RAM-~8%20MiB-success.svg)](#why-rust-why-one-binary)
 
 A self-hosted REST API and admin dashboard, written in full Rust, for the
 **official WhatsApp Business Platform (Cloud API)**. One static binary serves
@@ -6,6 +14,30 @@ the JSON API, the embedded web UI, signed webhooks, a Chatwoot bridge,
 Prometheus-style metrics, and an MCP (Model Context Protocol) stdio server
 for AI tooling. Multiple business numbers (accounts) are supported, each
 with its own Cloud API credentials, chats, consent records, and calls.
+
+```text
+Your app / AI agent / Chatwoot agents
+        │  REST + API keys · MCP (stdio) · signed webhooks
+        ▼
+┌──────────────────────────────────────────────────────────────┐
+│ wa-rust-api — one Rust binary (~6.4 MiB, ~8 MiB idle RAM)    │
+│ Axum + Tokio + SQLite · embedded dashboard · consent guard   │
+│ 24-hour window tracking · audit log · rate limiting          │
+└──────────────────────────────────────────────────────────────┘
+        │  Graph API v27.0 · Meta webhooks (HMAC-verified)
+        ▼
+WhatsApp Business Platform (Cloud API) — official Meta API
+        ▼
+Your customers on WhatsApp
+```
+
+**Contents:** [Status](#status-and-honesty-notes) · [Features](#features) ·
+[Quick start](#quick-start-demo-mode-no-whatsapp-account-needed) ·
+[Docker](#quick-start-docker) · [Configuration](#configuration) ·
+[API reference](#api-reference) · [Dashboard](#dashboard) ·
+[MCP](#mcp-server) · [Compliance](docs/COMPLIANCE.md) ·
+[Going official](docs/OFFICIAL-META.md) · [Security](SECURITY.md) ·
+[Roadmap](#roadmap) · [Ringkasan Bahasa Indonesia](#ringkasan-bahasa-indonesia)
 
 > **Third-party software — not affiliated with Meta or WhatsApp.**
 > wa-rust-api is an independent open-source project. It is **not affiliated
@@ -111,7 +143,7 @@ This project is explicit about what is and is not proven:
 Requirements: a Rust toolchain (stable) — or use Docker below.
 
 ```bash
-git clone <your-fork-or-mirror> wa-rust-api
+git clone https://github.com/mybooam/wa-rust-api.git
 cd wa-rust-api
 
 # 1. Create an admin password hash (prompts for the password).
@@ -469,6 +501,46 @@ cargo audit   # optional; CI runs it as non-blocking
 
 CI (`.github/workflows/ci.yml`) runs formatting, Clippy with warnings
 denied, the test suite, and `cargo audit` (continue-on-error).
+
+## Why Rust, why one binary
+
+Most WhatsApp gateways are a Node/Python service plus a database server
+plus a frontend build. wa-rust-api is deliberately the opposite:
+
+| | Typical gateway | wa-rust-api |
+| --- | --- | --- |
+| Runtime | Node/Python + dependencies | One static Rust binary |
+| Dashboard | Separate frontend build | Embedded in the binary |
+| Database | External server | SQLite (WAL), one file |
+| Binary / image | Hundreds of MiB | ~6.4 MiB binary, distroless image |
+| Idle RAM | 100+ MiB | ~8 MiB (measured) |
+| WhatsApp route | Often unofficial QR session | Official Cloud API only |
+
+That makes it cheap to run on a small VPS, easy to back up (one data
+directory), and easy to audit (one codebase, no runtime supply chain
+beyond the binary).
+
+## Roadmap
+
+- [x] Official Cloud API engine: text, templates, media by link, 24-hour
+  window, consent guard, Meta webhooks
+- [x] Embedded dashboard, multi-account, signed webhooks, API keys
+- [x] Chatwoot bridge, MCP server, call signaling state machine
+- [x] Embedded Signup foundation (mock-tested)
+- [ ] Proven end-to-end against a real Meta test number
+- [ ] Proven against a real Chatwoot instance
+- [ ] Calling API voice media (WebRTC/SIP) with user call permission
+- [ ] Media download by media ID, template management CRUD
+- [ ] Tech Provider onboarding flow (App Review assets, hosted signup)
+
+## Contributing
+
+Issues and pull requests are welcome. Please keep changes aligned with
+the project's core rules: **official Cloud API only** (no linked-device
+or QR-session engines), consent-first messaging, secrets encrypted at
+rest and never logged, and honest status notes for anything not yet
+proven against real Meta/Chatwoot. Run `cargo fmt`, `cargo clippy
+--all-targets -- -D warnings`, and `cargo test` before opening a PR.
 
 ## License
 
