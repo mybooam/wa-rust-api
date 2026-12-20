@@ -37,7 +37,7 @@ Your customers on WhatsApp
 [API reference](#api-reference) · [Dashboard](#dashboard) ·
 [MCP](#mcp-server) · [Compliance](docs/COMPLIANCE.md) · [Website OTP](docs/OTP.md) ·
 [Going official](docs/OFFICIAL-META.md) · [Security](SECURITY.md) ·
-[Roadmap](#roadmap) · [Ringkasan Bahasa Indonesia](#ringkasan-bahasa-indonesia)
+[Roadmap](#roadmap)
 
 > **Third-party software — not affiliated with Meta or WhatsApp.**
 > wa-rust-api is an independent open-source project. It is **not affiliated
@@ -575,46 +575,3 @@ MIT — see [LICENSE](LICENSE). Copyright (c) 2026 mybooam.
 WhatsApp is a trademark of Meta Platforms, Inc. This project is not
 affiliated with or endorsed by WhatsApp or Meta.
 
----
-
-## Ringkasan (Bahasa Indonesia)
-
-**wa-rust-api** adalah platform pihak ketiga untuk **WhatsApp Business
-Platform (Cloud API) resmi**, ditulis full Rust dalam satu binary: API
-JSON, dashboard web tertanam (dark, responsif HP, update live via SSE),
-webhook bertanda tangan HMAC-SHA256, API key berscope
-(`read`/`write`/`admin`), jembatan Chatwoot, metrik, dan server MCP untuk
-tool AI. **Tidak berafiliasi dengan Meta atau WhatsApp.** Tidak ada engine
-linked-device/QR — jalur itu tidak didukung karena melanggar ketentuan
-WhatsApp. Engine `mock` hanya demo/CI dan tidak pernah bicara ke WhatsApp.
-
-**OTP website:** kode login 6 digit ke WhatsApp pengguna lewat template
-Authentication resmi Meta (`POST /accounts/{id}/otp` + `/otp/verify`),
-tersimpan hanya sebagai hash HMAC ber-pepper, sekali pakai, ada cooldown
-dan batas per jam; kode tidak pernah dikembalikan/dilog (mock demo
-menampilkan `demo_code` berlabel). Template Authentication harus dibuat
-dan disetujui Meta dulu. Detail: [docs/OTP.md](docs/OTP.md).
-
-**Kepatuhan:** template bisnis di luar jendela 24 jam wajib template
-disetujui Meta dan kontak dengan opt-in tercatat (tanpa opt-in ditolak
-lokal `409 opt_in_required`); pesan masuk dari pengguna mencatat opt-in
-implisit; kata STOP/BERHENTI otomatis opt-out. Detail:
-[docs/COMPLIANCE.md](docs/COMPLIANCE.md).
-
-**Status jujur:** engine resmi `cloud` terimplementasi dan terbukti
-melawan mock Graph API lokal di test suite, **belum terbukti dengan
-kredensial Meta asli** — uji dulu dengan test number Meta Anda
-(docs/OFFICIAL-META.md). Embedded Signup baru fondasi mock-tested;
-melayani bisnis lain wajib status Tech Provider. Panggilan suara baru
-signaling + state machine + webhook, belum ada media WebRTC/SIP. Riwayat
-git lama masih memuat engine QR yang sudah dihapus (history tidak
-di-rewrite); jangan gunakan commit lama.
-
-**Mulai cepat:** jalankan `wa-rust-api hash-password`, simpan hasilnya ke
-`WA_ADMIN_PASSWORD_HASH`, lalu `cargo run --release -- serve` (atau
-`docker compose up --build` setelah menyalin `.env.example` menjadi
-`.env`). Buka `http://127.0.0.1:8080/ui`, masuk, buat akun **cloud
-(official)** lalu simpan konfigurasi Cloud API-nya — atau akun **mock
-(demo)** untuk mencoba tanpa WhatsApp. Selalu pasang TLS (reverse proxy)
-sebelum membuka layanan ke jaringan, cadangkan `WA_DATA_DIR`, dan atur
-`WA_ENCRYPTION_KEY` agar kredensial terenkripsi saat disimpan.
