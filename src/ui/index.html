@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="wa-rust-api administration dashboard">
+  <title>wa-rust-api</title>
+  <link rel="stylesheet" href="/ui/style.css">
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <!-- Login -->
+  <section id="login-view" class="login-view" hidden>
+    <div class="login-card">
+      <div class="brand brand-large">
+        <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12 2a10 10 0 0 0-8.6 15.1L2 22l5.1-1.3A10 10 0 1 0 12 2Zm5.2 14.2c-.2.6-1.3 1.2-1.8 1.2-.5.1-1 .2-3.4-.7-2.9-1.2-4.7-4.1-4.9-4.3-.1-.2-1.1-1.5-1.1-2.9s.7-2 1-2.3c.2-.3.5-.3.7-.3h.5c.2 0 .4 0 .6.5l.9 2.1c.1.2.1.4 0 .6l-.4.6-.4.5c-.1.1-.3.3-.1.6.2.3.8 1.4 1.8 2.2 1.2 1.1 2.3 1.5 2.6 1.6.3.1.5.1.7-.1l1-1.2c.2-.3.4-.2.7-.1l2.1 1c.3.2.5.3.6.4 0 .1 0 .7-.2 1.2Z"/></svg>
+        <span>wa-rust-api</span>
+      </div>
+      <p class="login-subtitle">Sign in to the administration dashboard.</p>
+      <form id="login-form" class="form" autocomplete="on">
+        <label class="field">
+          <span>Admin password</span>
+          <input id="login-password" name="password" type="password" autocomplete="current-password" required autofocus>
+        </label>
+        <p id="login-error" class="form-error" role="alert" hidden></p>
+        <button class="button button-primary button-block" type="submit">Sign in</button>
+      </form>
+      <p class="login-note">The session cookie is HttpOnly. API clients should use a scoped API key instead of this dashboard.</p>
+    </div>
+  </section>
+
+  <!-- Application shell -->
+  <div id="app-view" class="app-shell" hidden>
+    <header class="topbar">
+      <button id="nav-toggle" class="icon-button nav-toggle" type="button" aria-label="Toggle navigation" aria-expanded="false" aria-controls="sidebar">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M4 6h16v2H4V6Zm0 5h16v2H4v-2Zm0 5h16v2H4v-2Z"/></svg>
+      </button>
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12 2a10 10 0 0 0-8.6 15.1L2 22l5.1-1.3A10 10 0 1 0 12 2Zm5.2 14.2c-.2.6-1.3 1.2-1.8 1.2-.5.1-1 .2-3.4-.7-2.9-1.2-4.7-4.1-4.9-4.3-.1-.2-1.1-1.5-1.1-2.9s.7-2 1-2.3c.2-.3.5-.3.7-.3h.5c.2 0 .4 0 .6.5l.9 2.1c.1.2.1.4 0 .6l-.4.6-.4.5c-.1.1-.3.3-.1.6.2.3.8 1.4 1.8 2.2 1.2 1.1 2.3 1.5 2.6 1.6.3.1.5.1.7-.1l1-1.2c.2-.3.4-.2.7-.1l2.1 1c.3.2.5.3.6.4 0 .1 0 .7-.2 1.2Z"/></svg>
+        <span>wa-rust-api</span>
+      </div>
+      <div class="topbar-actions">
+        <span id="live-status" class="live-status" title="Live event stream">
+          <span class="live-dot" aria-hidden="true"></span><span id="live-status-text">Connecting</span>
+        </span>
+        <button id="refresh-button" class="button button-ghost" type="button">Refresh</button>
+        <button id="logout-button" class="button button-ghost" type="button">Sign out</button>
+      </div>
+    </header>
+
+    <div class="layout">
+      <nav id="sidebar" class="sidebar" aria-label="Dashboard sections">
+        <button class="nav-item is-active" type="button" data-section="dashboard">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M4 4h7v7H4V4Zm9 0h7v4h-7V4ZM4 13h7v7H4v-7Zm9-2h7v9h-7v-9Z"/></svg>
+          <span>Dashboard</span>
+        </button>
+        <button class="nav-item" type="button" data-section="accounts">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 12a5 5 0 1 0-5-5 5 5 0 0 0 5 5Zm0 2c-4 0-8 2-8 5v1h16v-1c0-3-4-5-8-5Z"/></svg>
+          <span>Accounts</span>
+        </button>
+        <button class="nav-item" type="button" data-section="chats">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M4 3h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H8l-5 4V4a1 1 0 0 1 1-1Z"/></svg>
+          <span>Chats</span>
+        </button>
+        <button class="nav-item" type="button" data-section="calls">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6.6 10.8a15.6 15.6 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.2c1.1.4 2.3.6 3.6.6a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1C10.4 21 3 13.6 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.2.2 2.4.6 3.6a1 1 0 0 1-.3 1l-2.2 2.2Z"/></svg>
+          <span>Calls</span>
+        </button>
+        <button class="nav-item" type="button" data-section="webhooks">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5L13 2Z"/></svg>
+          <span>Webhooks</span>
+        </button>
+        <button class="nav-item" type="button" data-section="api-keys">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M14.5 3A6.5 6.5 0 0 0 8 9.5c0 .6.1 1.2.2 1.7L3 16.4V21h4.6v-3h3v-3h3l1.5-1.5A6.5 6.5 0 1 0 14.5 3Zm0 3a2 2 0 1 1 0 4 2 2 0 0 1 0-4Z"/></svg>
+          <span>API keys</span>
+        </button>
+        <button class="nav-item" type="button" data-section="chatwoot">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 3a9 9 0 1 0 9 9h-3a6 6 0 1 1-6-6v3l4-4-4-4v2Z"/></svg>
+          <span>Chatwoot</span>
+        </button>
+        <button class="nav-item" type="button" data-section="audit">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6 2h9l5 5v15H6V2Zm8 1.5V8h4.5L14 3.5ZM8.5 12h7v2h-7v-2Zm0 4h7v2h-7v-2Z"/></svg>
+          <span>Audit log</span>
+        </button>
+        <p class="sidebar-note">Unofficial WhatsApp client. Use at your own risk; accounts can be restricted or banned.</p>
+      </nav>
+
+      <main id="main" class="main" tabindex="-1">
+        <!-- Dashboard -->
+        <section id="section-dashboard" class="section is-active" aria-labelledby="dashboard-title">
+          <div class="section-header">
+            <div>
+              <h1 id="dashboard-title">Dashboard</h1>
+              <p>Service, account, and integration status at a glance.</p>
+            </div>
+            <span id="dashboard-updated" class="muted"></span>
+          </div>
+          <div class="cards">
+            <article class="card stat-card">
+              <span class="stat-label">Service</span>
+              <strong id="stat-service" class="stat-value">—</strong>
+              <span id="stat-service-detail" class="stat-detail">Checking readiness</span>
+            </article>
+            <article class="card stat-card">
+              <span class="stat-label">Accounts</span>
+              <strong id="stat-accounts" class="stat-value">—</strong>
+              <span id="stat-accounts-detail" class="stat-detail">—</span>
+            </article>
+            <article class="card stat-card">
+              <span class="stat-label">Connected</span>
+              <strong id="stat-connected" class="stat-value">—</strong>
+              <span id="stat-connected-detail" class="stat-detail">—</span>
+            </article>
+            <article class="card stat-card">
+              <span class="stat-label">Webhooks</span>
+              <strong id="stat-webhooks" class="stat-value">—</strong>
+              <span id="stat-webhooks-detail" class="stat-detail">—</span>
+            </article>
+            <article class="card stat-card">
+              <span class="stat-label">API keys</span>
+              <strong id="stat-api-keys" class="stat-value">—</strong>
+              <span class="stat-detail">Active keys are listed in API keys</span>
+            </article>
+            <article class="card stat-card">
+              <span class="stat-label">Chatwoot</span>
+              <strong id="stat-chatwoot" class="stat-value">—</strong>
+              <span id="stat-chatwoot-detail" class="stat-detail">—</span>
+            </article>
+          </div>
+          <article class="card">
+            <div class="card-header">
+              <h2>Accounts overview</h2>
+              <button class="button button-ghost" type="button" data-goto="accounts">Manage accounts</button>
+            </div>
+            <div id="dashboard-accounts" class="list"></div>
+          </article>
+          <article class="card">
+            <div class="card-header">
+              <h2>Recent live events</h2>
+              <button id="clear-events-button" class="button button-ghost" type="button">Clear</button>
+            </div>
+            <div id="recent-events" class="list">
+              <p class="empty">No live events received yet.</p>
+            </div>
+          </article>
+        </section>
+
+        <!-- Accounts -->
+        <section id="section-accounts" class="section" aria-labelledby="accounts-title" hidden>
+          <div class="section-header">
+            <div>
+              <h1 id="accounts-title">Accounts</h1>
+              <p>Create WhatsApp accounts, pair them by QR or pair code, and control their connection.</p>
+            </div>
+          </div>
+          <div class="grid grid-sidebar">
+            <article class="card">
+              <h2>New account</h2>
+              <form id="account-form" class="form">
+                <label class="field">
+                  <span>Name</span>
+                  <input id="account-name" name="name" type="text" maxlength="120" placeholder="Support line" required>
+                </label>
+                <label class="field">
+                  <span>Account ID <span class="muted">(optional)</span></span>
+                  <input id="account-id" name="id" type="text" maxlength="80" placeholder="support-1" autocomplete="off">
+                </label>
+                <label class="field">
+                  <span>Phone <span class="muted">(optional, international format)</span></span>
+                  <input id="account-phone" name="phone" type="tel" maxlength="32" placeholder="+6281234567890" autocomplete="off">
+                </label>
+                <button class="button button-primary" type="submit">Create account</button>
+              </form>
+            </article>
+            <article class="card">
+              <div class="card-header">
+                <h2>Your accounts</h2>
+                <button class="button button-ghost" type="button" data-refresh="accounts">Refresh</button>
+              </div>
+              <div id="accounts-list" class="list"></div>
+            </article>
+          </div>
+
+          <article id="pairing-panel" class="card" hidden>
+            <div class="card-header">
+              <div>
+                <h2 id="pairing-title">Pair account</h2>
+                <p id="pairing-subtitle" class="muted"></p>
+              </div>
+              <button id="pairing-close" class="button button-ghost" type="button">Close</button>
+            </div>
+            <div class="pairing-grid">
+              <div class="qr-box">
+                <div id="qr-container" class="qr-container">
+                  <p class="empty">Request a QR code to display it here.</p>
+                </div>
+                <p id="qr-status" class="muted"></p>
+                <div class="button-row">
+                  <button id="qr-refresh" class="button" type="button">Get QR code</button>
+                  <button id="mock-scan" class="button button-primary" type="button" hidden>Simulate QR scan (mock)</button>
+                </div>
+                <details id="qr-payload-details" hidden>
+                  <summary>QR payload</summary>
+                  <code id="qr-payload" class="code-block"></code>
+                </details>
+              </div>
+              <div>
+                <h3>Pair with phone number</h3>
+                <p class="muted">Enter the WhatsApp number, then type the returned code into WhatsApp under Linked devices.</p>
+                <form id="pair-code-form" class="form">
+                  <label class="field">
+                    <span>Phone number</span>
+                    <input id="pair-phone" name="phone" type="tel" maxlength="32" placeholder="+6281234567890" required>
+                  </label>
+                  <button class="button" type="submit">Request pair code</button>
+                </form>
+                <p id="pair-code-result" class="pair-code" hidden></p>
+
+                <div id="mock-incoming-box" hidden>
+                  <h3>Simulate incoming message (mock)</h3>
+                  <form id="mock-incoming-form" class="form">
+                    <label class="field">
+                      <span>From</span>
+                      <input id="mock-from" name="from" type="text" placeholder="+6281234567890 or 62812…@s.whatsapp.net" required>
+                    </label>
+                    <label class="field">
+                      <span>Text</span>
+                      <textarea id="mock-text" name="text" rows="3" placeholder="Hello from the mock engine" required></textarea>
+                    </label>
+                    <button class="button" type="submit">Inject incoming message</button>
+                  </form>
+                </div>
+              </div>
+            </div>
+          </article>
+        </section>
+
+        <!-- Chats -->
+        <section id="section-chats" class="section" aria-labelledby="chats-title" hidden>
+          <div class="section-header">
+            <div>
+              <h1 id="chats-title">Chats</h1>
+              <p>Browse conversations and send text or media messages.</p>
+            </div>
+          </div>
+          <article class="card">
+            <div class="toolbar">
+              <label class="field field-inline">
+                <span>Account</span>
+                <select id="chat-account"></select>
+              </label>
+              <button id="chats-refresh" class="button" type="button">Refresh chats</button>
+            </div>
+            <div class="chat-layout">
+              <div>
+                <h2 class="visually-hidden">Chat list</h2>
+                <div id="chat-list" class="list chat-list"></div>
+              </div>
+              <div class="thread-panel">
+                <div class="card-header">
+                  <div>
+                    <h2 id="thread-title">No chat selected</h2>
+                    <p id="thread-subtitle" class="muted">Choose a chat, or send to a new recipient below.</p>
+                  </div>
+                  <div class="button-row">
+                    <button id="presence-composing" class="button button-small" type="button">Typing</button>
+                    <button id="presence-paused" class="button button-small" type="button">Stop typing</button>
+                    <button id="mark-read" class="button button-small" type="button">Mark read</button>
+                  </div>
+                </div>
+                <div id="thread-messages" class="thread-messages" aria-live="polite">
+                  <p class="empty">Messages will appear here.</p>
+                </div>
+                <form id="send-form" class="form send-form">
+                  <label class="field">
+                    <span>Recipient <span class="muted">(phone number or JID)</span></span>
+                    <input id="send-to" name="to" type="text" placeholder="+6281234567890" required>
+                  </label>
+                  <label class="field">
+                    <span>Message</span>
+                    <textarea id="send-text" name="text" rows="3" placeholder="Type a message"></textarea>
+                  </label>
+                  <details>
+                    <summary>Send media instead</summary>
+                    <div class="form form-nested">
+                      <label class="field">
+                        <span>Media URL</span>
+                        <input id="send-media-url" name="media_url" type="url" placeholder="https://example.com/photo.jpg">
+                      </label>
+                      <div class="form-row">
+                        <label class="field">
+                          <span>Kind</span>
+                          <select id="send-media-kind" name="kind">
+                            <option value="image">Image</option>
+                            <option value="video">Video</option>
+                            <option value="audio">Audio</option>
+                            <option value="document">Document</option>
+                          </select>
+                        </label>
+                        <label class="field">
+                          <span>Caption <span class="muted">(optional)</span></span>
+                          <input id="send-caption" name="caption" type="text" maxlength="1024">
+                        </label>
+                      </div>
+                      <p class="muted">If a media URL is filled in, the media message is sent and the text field is ignored.</p>
+                    </div>
+                  </details>
+                  <button class="button button-primary" type="submit">Send message</button>
+                </form>
+              </div>
+            </div>
+          </article>
+        </section>
+
+        <!-- Calls -->
+        <section id="section-calls" class="section" aria-labelledby="calls-title" hidden>
+          <div class="section-header">
+            <div>
+              <h1 id="calls-title">Calls</h1>
+              <p>Start and manage call signaling. Voice media is not bridged to the browser in this build.</p>
+            </div>
+          </div>
+          <div class="grid grid-sidebar">
+            <article class="card">
+              <h2>Start a call</h2>
+              <form id="call-form" class="form">
+                <label class="field">
+                  <span>Account</span>
+                  <select id="call-account"></select>
+                </label>
+                <label class="field">
+                  <span>Call recipient <span class="muted">(phone number or JID)</span></span>
+                  <input id="call-to" name="to" type="text" placeholder="+6281234567890" required>
+                </label>
+                <button class="button button-primary" type="submit">Start call</button>
+                <p class="muted">This creates the call and drives its state machine and webhooks. There is no in-browser audio yet.</p>
+              </form>
+            </article>
+            <article class="card">
+              <div class="card-header">
+                <h2>Calls</h2>
+                <button class="button button-ghost" type="button" data-refresh="calls">Refresh</button>
+              </div>
+              <div id="calls-list" class="list"></div>
+            </article>
+          </div>
+        </section>
+
+        <!-- Webhooks -->
+        <section id="section-webhooks" class="section" aria-labelledby="webhooks-title" hidden>
+          <div class="section-header">
+            <div>
+              <h1 id="webhooks-title">Webhooks</h1>
+              <p>Receive signed HTTP callbacks for messages, account status, and calls.</p>
+            </div>
+          </div>
+          <div class="grid grid-sidebar">
+            <article class="card">
+              <h2>New webhook</h2>
+              <form id="webhook-form" class="form">
+                <label class="field">
+                  <span>Endpoint URL</span>
+                  <input id="webhook-url" name="url" type="url" placeholder="https://example.com/hooks/wa" required>
+                </label>
+                <fieldset class="field">
+                  <legend>Events</legend>
+                  <div id="webhook-events" class="checkbox-grid">
+                    <label><input type="checkbox" name="event" value="message.received" checked> message.received</label>
+                    <label><input type="checkbox" name="event" value="message.sent" checked> message.sent</label>
+                    <label><input type="checkbox" name="event" value="account.status"> account.status</label>
+                    <label><input type="checkbox" name="event" value="call.ringing"> call.ringing</label>
+                    <label><input type="checkbox" name="event" value="call.connected"> call.connected</label>
+                    <label><input type="checkbox" name="event" value="call.ended"> call.ended</label>
+                    <label><input type="checkbox" name="event" value="call.rejected"> call.rejected</label>
+                    <label><input type="checkbox" name="event" value="*"> * (all events)</label>
+                  </div>
+                </fieldset>
+                <label class="field">
+                  <span>Signing secret <span class="muted">(optional; generated if empty)</span></span>
+                  <input id="webhook-secret" name="secret" type="password" autocomplete="new-password">
+                </label>
+                <button class="button button-primary" type="submit">Create webhook</button>
+              </form>
+              <div id="webhook-secret-result" class="secret-result" hidden>
+                <h3>Webhook secret — save it now</h3>
+                <p class="muted">It is shown only once. Verify deliveries with the <code>X-Wa-Signature</code> header.</p>
+                <code id="webhook-secret-value" class="code-block"></code>
+                <button id="webhook-secret-copy" class="button button-small" type="button">Copy secret</button>
+              </div>
+            </article>
+            <article class="card">
+              <div class="card-header">
+                <h2>Configured webhooks</h2>
+                <button class="button button-ghost" type="button" data-refresh="webhooks">Refresh</button>
+              </div>
+              <div id="webhooks-list" class="list"></div>
+            </article>
+          </div>
+          <article id="deliveries-panel" class="card" hidden>
+            <div class="card-header">
+              <h2 id="deliveries-title">Deliveries</h2>
+              <button id="deliveries-close" class="button button-ghost" type="button">Close</button>
+            </div>
+            <div id="deliveries-list" class="list"></div>
+          </article>
+        </section>
+
+        <!-- API keys -->
+        <section id="section-api-keys" class="section" aria-labelledby="api-keys-title" hidden>
+          <div class="section-header">
+            <div>
+              <h1 id="api-keys-title">API keys</h1>
+              <p>Scoped bearer keys for API clients. The full key is shown only once, at creation.</p>
+            </div>
+          </div>
+          <div class="grid grid-sidebar">
+            <article class="card">
+              <h2>New API key</h2>
+              <form id="api-key-form" class="form">
+                <label class="field">
+                  <span>Name</span>
+                  <input id="api-key-name" name="name" type="text" maxlength="120" placeholder="crm-production" required>
+                </label>
+                <fieldset class="field">
+                  <legend>Scopes</legend>
+                  <div class="checkbox-grid">
+                    <label><input type="checkbox" name="scope" value="read" checked> read</label>
+                    <label><input type="checkbox" name="scope" value="write" checked> write</label>
+                    <label><input type="checkbox" name="scope" value="admin"> admin</label>
+                  </div>
+                </fieldset>
+                <label class="field">
+                  <span>Expires in days <span class="muted">(optional)</span></span>
+                  <input id="api-key-expires" name="expires_in_days" type="number" min="1" max="3650" step="1" placeholder="90">
+                </label>
+                <button class="button button-primary" type="submit">Create API key</button>
+              </form>
+              <div id="api-key-result" class="secret-result" hidden>
+                <h3>API key — copy it now</h3>
+                <p class="muted">It will not be shown again. Store it in your secret manager.</p>
+                <code id="api-key-value" class="code-block"></code>
+                <button id="api-key-copy" class="button button-small" type="button">Copy key</button>
+              </div>
+            </article>
+            <article class="card">
+              <div class="card-header">
+                <h2>Existing keys</h2>
+                <button class="button button-ghost" type="button" data-refresh="api-keys">Refresh</button>
+              </div>
+              <div id="api-keys-list" class="list"></div>
+            </article>
+          </div>
+        </section>
+
+        <!-- Chatwoot -->
+        <section id="section-chatwoot" class="section" aria-labelledby="chatwoot-title" hidden>
+          <div class="section-header">
+            <div>
+              <h1 id="chatwoot-title">Chatwoot</h1>
+              <p>Bridge WhatsApp accounts to a Chatwoot inbox.</p>
+            </div>
+            <button class="button button-ghost" type="button" data-refresh="chatwoot">Refresh status</button>
+          </div>
+          <div class="grid grid-sidebar">
+            <article class="card">
+              <h2>Integration status</h2>
+              <div id="chatwoot-status" class="list"></div>
+              <p class="muted">Point Chatwoot's webhook at <code>POST /chatwoot/webhook</code> on this service. Incoming Chatwoot events are verified with the <code>X-Chatwoot-Signature</code> HMAC header.</p>
+            </article>
+            <article class="card">
+              <h2>Configure an account</h2>
+              <form id="chatwoot-form" class="form">
+                <label class="field">
+                  <span>WhatsApp account</span>
+                  <select id="chatwoot-account"></select>
+                </label>
+                <label class="field">
+                  <span>Chatwoot base URL</span>
+                  <input id="chatwoot-base-url" name="base_url" type="url" placeholder="https://chatwoot.example.com" required>
+                </label>
+                <div class="form-row">
+                  <label class="field">
+                    <span>Chatwoot account ID</span>
+                    <input id="chatwoot-account-id" name="chatwoot_account_id" type="text" inputmode="numeric" placeholder="1" required>
+                  </label>
+                  <label class="field">
+                    <span>Inbox ID</span>
+                    <input id="chatwoot-inbox-id" name="inbox_id" type="text" inputmode="numeric" placeholder="2" required>
+                  </label>
+                </div>
+                <label class="field">
+                  <span>Chatwoot API token</span>
+                  <input id="chatwoot-api-token" name="api_token" type="password" autocomplete="new-password" required>
+                </label>
+                <label class="field">
+                  <span>Webhook secret <span class="muted">(optional)</span></span>
+                  <input id="chatwoot-webhook-secret" name="webhook_secret" type="password" autocomplete="new-password">
+                </label>
+                <button class="button button-primary" type="submit">Save Chatwoot config</button>
+                <p class="muted">Tokens are stored encrypted at rest when <code>WA_ENCRYPTION_KEY</code> is configured.</p>
+              </form>
+            </article>
+          </div>
+        </section>
+
+        <!-- Audit -->
+        <section id="section-audit" class="section" aria-labelledby="audit-title" hidden>
+          <div class="section-header">
+            <div>
+              <h1 id="audit-title">Audit log</h1>
+              <p>Recent administrative and API actions.</p>
+            </div>
+            <div class="button-row">
+              <label class="field field-inline">
+                <span>Limit</span>
+                <select id="audit-limit">
+                  <option value="25">25</option>
+                  <option value="50" selected>50</option>
+                  <option value="100">100</option>
+                  <option value="200">200</option>
+                </select>
+              </label>
+              <button class="button" type="button" data-refresh="audit">Refresh</button>
+            </div>
+          </div>
+          <article class="card">
+            <div id="audit-list" class="list"></div>
+          </article>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
+</body>
+</html>

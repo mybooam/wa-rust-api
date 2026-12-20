@@ -1,0 +1,24 @@
+# Rust build output
+/target
+**/*.rs.bk
+
+# Local runtime data (WhatsApp sessions and state — treat as secrets)
+/data
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Environment and secrets (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Editor / OS noise
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
